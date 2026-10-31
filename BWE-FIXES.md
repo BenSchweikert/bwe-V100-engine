@@ -91,3 +91,21 @@ shows up as a repetition score near 1.0 with the answer failing.
 python3 bench/quality.py --base http://127.0.0.1:8084   # in another
 python3 bench/bench.py   --base http://127.0.0.1:8084 --label swift --conc 1 --requests 8
 ```
+
+## Kernel: vectorized FP32 to FP16 conversion
+
+`ggml/src/ggml-cuda/convert.cu`: the generic `convert_unary` kernel converts one float per
+thread, which leaves the V100's memory bandwidth behind (about 65% DRAM throughput). For the
+contiguous float-to-half case it now reads `float4` and writes `half2` pairs, reaching about 89%
+DRAM throughput.
+
+Measured on the V100-SXM2-32GB with `llama-bench` (Swift-1.5-Qwen3.8-27B-Q4_K_M, q8_0 KV,
+`-b 2048 -ub 2048`, `-r 3`):
+
+| test    | before | after  |
+|---------|-------:|-------:|
+| pp8192  | 1123   | 1152   |
+| pp32768 | 830    | 893    |
+
+The fallback path is unchanged for every other type, stride, or unaligned size.
+`test-backend-ops -o CPY` passes.

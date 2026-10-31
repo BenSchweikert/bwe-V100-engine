@@ -520,6 +520,15 @@ static __global__ void convert_unary(
     }
 }
 
+static __global__ void convert_f32_f16_vectorized(const float4 * __restrict__ x, half2 * __restrict__ y, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (2*i < n) {
+        const float4 v = x[i];
+        y[2*i] = __floats2half2_rn(v.x, v.y);
+        y[2*i + 1] = __floats2half2_rn(v.z, v.w);
+    }
+}
+
 template <typename src_t, typename dst_t>
 static void convert_unary_cuda(const void * vx, dst_t * y,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
@@ -527,6 +536,13 @@ static void convert_unary_cuda(const void * vx, dst_t * y,
     const int64_t ne0203 = ne02*ne03;
     const uint3 ne02_fdv = init_fastdiv_values(ne02);
     const dim3 num_blocks((ne00 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE, (int)std::min(ne01, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
+    if constexpr (std::is_same<src_t, float>::value && std::is_same<dst_t, half>::value) {
+        if (ne0203 == 1 && s01 == ne00 && s02 == ne01*ne00 && s03 == ne01*ne00 && ne00 % 4 == 0) {
+            convert_f32_f16_vectorized<<<(ne00*ne01 + 4*CUDA_DEQUANTIZE_BLOCK_SIZE - 1)/(4*CUDA_DEQUANTIZE_BLOCK_SIZE),
+                                         CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const float4 *) vx, (half2 *) y, ne00*ne01);
+            return;
+        }
+    }
     convert_unary<src_t><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>
         (vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
 }
