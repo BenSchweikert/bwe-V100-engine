@@ -1,5 +1,12 @@
 # llama-superfast-v100-BWE-q8-dflash2
 
+> **This repository ([`andreasknopke/bwe-V100-engine`](https://github.com/andreasknopke/bwe-V100-engine))** is the
+> engine as we build and run it, with two things added on top of the fork below: [the local fixes](BWE-FIXES.md)
+> (a gapped draft cache on resumed prompts, and less log noise) and the
+> [recommendation to run Swift 1.5 as the primary checkpoint](RECOMMENDATION-SWIFT.md), which
+> [`bwe_run.sh`](bwe_run.sh) already does by default. Built and run on one V100 32 GB under WSL2, CUDA 12.8,
+> `sm_70`.
+
 A fork of [bitexploder/llama-superfast-v100](https://github.com/bitexploder/llama-superfast-v100), the llama.cpp fork
 tuned for the Tesla V100 (Volta, `sm_70`), made for **one V100 card**, a **single user**, **up to four concurrent slots**
 on a **unified KV cache**, and the **DFlash2 speculative draft**: agentic work made palatable at the model's whole

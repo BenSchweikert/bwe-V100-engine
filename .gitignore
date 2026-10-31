@@ -1,0 +1,15 @@
+# build output and local logs
+build/
+*.log
+configure.log
+dl*.log
+
+# model weights: multi-GB, not in the repo. The vocab test files under models/ stay tracked.
+models/*.gguf
+!models/ggml-vocab-*.gguf
+
+# local secrets
+.env
+
+# local launcher backups
+*.spec-backup

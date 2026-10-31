@@ -2107,7 +2107,7 @@ private:
             }
             tu_peer_rows = llama_decode_job_peer_rows(ctx_tgt);
             tu_publish();
-            LOG_WRN("[scheduler] startup: tu_capable=%d tu_engaged=%d can_run=%d tu_policy_on=%d n_parallel=%d mctx=%d kv_unified=%d n_ctx=%d n_ctx_slot=%d n_batch=%d n_ubatch=%d type_k=%d type_v=%d force=%d slice_ms=%d group=%d one_sync=%d\n",
+            LOG_TRC("[scheduler] startup: tu_capable=%d tu_engaged=%d can_run=%d tu_policy_on=%d n_parallel=%d mctx=%d kv_unified=%d n_ctx=%d n_ctx_slot=%d n_batch=%d n_ubatch=%d type_k=%d type_v=%d force=%d slice_ms=%d group=%d one_sync=%d\n",
                     (int) tu_capable, (int) tu_engaged, (int) can_run, (int) tu_policy.on,
                     params_base.n_parallel, (int) (mctx != nullptr), (int) params_base.kv_unified,
                     (int) llama_n_ctx(ctx_tgt), n_ctx_slot(), (int) llama_n_batch(ctx_tgt), (int) llama_n_ubatch(ctx_tgt),
@@ -2322,7 +2322,7 @@ private:
             ret = get_slot_by_id(task.id_slot);
             // the job's slot is not touched before the job ends
             if (ret && ret->held()) {
-                LOG_WRN("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=-1 reason=by_id_tu_owned task_tokens=%d\n",
+                LOG_TRC("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=-1 reason=by_id_tu_owned task_tokens=%d\n",
                         ggml_time_us(), task.id, task.id_slot, task.n_tokens());
                 return nullptr;
             }
@@ -2433,7 +2433,7 @@ private:
         }
 
         if (task.type == SERVER_TASK_TYPE_COMPLETION) {
-            LOG_WRN("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=%d reason=%s t_last_used=%" PRId64 " slot_prompt_tokens=%d task_tokens=%d\n",
+            LOG_TRC("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=%d reason=%s t_last_used=%" PRId64 " slot_prompt_tokens=%d task_tokens=%d\n",
                     ggml_time_us(), task.id, task.id_slot, ret ? ret->id : -1, select_reason,
                     ret ? ret->t_last_used : (int64_t) -1, ret ? ret->prompt.n_tokens() : 0, task.n_tokens());
         }
@@ -2516,7 +2516,7 @@ private:
                                 n_packed = llama_kv_pack_seqs(ctx_tgt, seqs.data(), seqs.size());
                             }
                         }
-                        LOG_WRN("[scheduler] cache_restore_room: t_us=%" PRId64 " slot=%d entry=%zu tokens, free=%u + own %zu, cleared=%zu, packed=%u: %s\n",
+                        LOG_TRC("[scheduler] cache_restore_room: t_us=%" PRId64 " slot=%d entry=%zu tokens, free=%u + own %zu, cleared=%zu, packed=%u: %s\n",
                                 ggml_time_us(), ret->id, n_entry, n_free, n_own, n_cleared, n_packed, restore ? "restore" : "no room, skipped");
                     }
                 }
@@ -2529,7 +2529,7 @@ private:
 
                 const size_t n_after = ret->prompt.tokens.size();
                 const size_t lcp     = ret->prompt.tokens.get_common_prefix(task.tokens);
-                LOG_WRN("[scheduler] prompt_cache: t_us=%" PRId64 " slot=%d saved=%zu tokens, loaded=%d (%zu tokens, %zu of them this prompt's), entries=%zu (%.1f MiB), %.1f ms\n",
+                LOG_TRC("[scheduler] prompt_cache: t_us=%" PRId64 " slot=%d saved=%zu tokens, loaded=%d (%zu tokens, %zu of them this prompt's), entries=%zu (%.1f MiB), %.1f ms\n",
                         ggml_time_us(), ret->id, saved ? n_before : (size_t) 0, lcp > lcp_before ? 1 : 0, n_after, lcp,
                         prompt_cache->states.size(), prompt_cache->size() / 1048576.0, (ggml_time_us() - t_start) / 1000.0);
             }
@@ -2741,7 +2741,7 @@ private:
         n_empty_consecutive = 0;
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
-        LOG_WRN("[scheduler] task_launch: t_us=%" PRId64 " id_task=%d slot=%d req_id_slot=%d task_tokens=%d n_predict=%d priority=%d cache_prompt=%d slot_cached_tokens=%d pos_min=%d pos_max=%d tu_eligible=%d\n",
+        LOG_TRC("[scheduler] task_launch: t_us=%" PRId64 " id_task=%d slot=%d req_id_slot=%d task_tokens=%d n_predict=%d priority=%d cache_prompt=%d slot_cached_tokens=%d pos_min=%d pos_max=%d tu_eligible=%d\n",
                 ggml_time_us(), slot.task->id, slot.id, slot.task->id_slot, slot.task->n_tokens(),
                 slot.n_predict_max, slot.task->params.priority, (int) slot.task->params.cache_prompt,
                 slot.prompt.n_tokens(),
@@ -3008,7 +3008,7 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
-        LOG_WRN("[scheduler] task_finish: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d n_gen=%d prompt_ms=%.2f gen_ms=%.2f draft_acc=%d/%d verif_steps=%d\n",
+        LOG_TRC("[scheduler] task_finish: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d n_gen=%d prompt_ms=%.2f gen_ms=%.2f draft_acc=%d/%d verif_steps=%d\n",
                 ggml_time_us(), slot.task ? slot.task->id : -1, slot.id,
                 slot.task ? slot.task->n_tokens() : 0, (int) slot.stats.n_prompt_cached,
                 (int) slot.stats.n_gen, (double) slot.stats.t_prompt_ms(), slot.stats.t_gen_us() / 1000.0,
@@ -3359,7 +3359,7 @@ private:
                     diag_declined_id    = task.id;
                     diag_declined_count = 1;
                     diag_declined_t0_us = now_us;
-                    LOG_WRN("[scheduler] task_declined_yielding: t_us=%" PRId64 " id_task=%d req_id_slot=%d task_tokens=%d\n",
+                    LOG_TRC("[scheduler] task_declined_yielding: t_us=%" PRId64 " id_task=%d req_id_slot=%d task_tokens=%d\n",
                             now_us, task.id, task.id_slot, task.n_tokens());
                 } else {
                     diag_declined_count++;
@@ -3371,7 +3371,7 @@ private:
 
         if (!is_yielding && task.type == SERVER_TASK_TYPE_COMPLETION && diag_declined_id == task.id && diag_declined_count > 0) {
             const int64_t now_us = ggml_time_us();
-            LOG_WRN("[scheduler] task_admitted_after_yield: t_us=%" PRId64 " id_task=%d req_id_slot=%d declined_count=%d yield_wait_ms=%.3f\n",
+            LOG_TRC("[scheduler] task_admitted_after_yield: t_us=%" PRId64 " id_task=%d req_id_slot=%d declined_count=%d yield_wait_ms=%.3f\n",
                     now_us, task.id, task.id_slot, diag_declined_count, (now_us - diag_declined_t0_us) / 1000.0);
             diag_declined_id    = -1;
             diag_declined_count = 0;
@@ -3406,7 +3406,7 @@ private:
 
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
-                        LOG_WRN("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d reason=no_slot_available task_tokens=%d\n",
+                        LOG_TRC("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d reason=no_slot_available task_tokens=%d\n",
                                 ggml_time_us(), id_task, task.id_slot, task.n_tokens());
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
@@ -3415,7 +3415,7 @@ private:
 
                     if (slot->is_processing() || slot->held()) {
                         // if requested slot is unavailable, we defer this task for processing later
-                        LOG_WRN("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d slot=%d reason=%s task_tokens=%d\n",
+                        LOG_TRC("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d slot=%d reason=%s task_tokens=%d\n",
                                 ggml_time_us(), id_task, task.id_slot, slot->id,
                                 slot->bg_saving ? "slot_bg_saving" : slot->tu_owned ? "slot_tu_owned" : "slot_processing", task.n_tokens());
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
@@ -5202,7 +5202,7 @@ private:
                              ",rem=" + std::to_string(readers[i].remaining) +
                              ",st=" + std::to_string((int) readers[i].slot->state) + ")";
                 }
-                LOG_WRN("[scheduler] tu_order: t_us=%" PRId64 " tu_engaged=%d tu_job_active=%d tu_job_slot=%d n_readers=%d tu_pick=%d readers=[%s]\n",
+                LOG_TRC("[scheduler] tu_order: t_us=%" PRId64 " tu_engaged=%d tu_job_active=%d tu_job_slot=%d n_readers=%d tu_pick=%d readers=[%s]\n",
                         ggml_time_us(), (int) tu_engaged, (int) tu_job.active,
                         tu_job.active && tu_job.slot ? tu_job.slot->id : -1,
                         cur_n_readers, cur_pick_slot, r_str.c_str());
@@ -5438,7 +5438,7 @@ private:
             tu_adapt.id_task = slot.task ? slot.task->id : -1;
             tu_adapt.ms_rl   = tu_job.group_ms / tu_job.group_rowlayers;
         }
-        LOG_WRN("TU job: slot %d, tokens %d, ubatches %d, groups %d, peer rounds %d, joint rounds %d, service ms %.1f, drafter ms %.1f, overhead ms %.1f, longest slice ms %.1f, rs_idx %d, steps %d, group us/row-layer %.1f, rounds per group %d, next rows %d\n",
+        LOG_TRC("TU job: slot %d, tokens %d, ubatches %d, groups %d, peer rounds %d, joint rounds %d, service ms %.1f, drafter ms %.1f, overhead ms %.1f, longest slice ms %.1f, rs_idx %d, steps %d, group us/row-layer %.1f, rounds per group %d, next rows %d\n",
                 slot.id, info.n_tokens, info.n_ubatches, info.n_groups, tu_job.peer_rounds, tu_job.joint_rounds,
                 tu_job.service_ms, tu_job.drafter_ms, info.t_host_ms, tu_job.longest_slice_ms, info.rs_idx, tu_job.steps,
                 1000.0*tu_adapt.ms_rl, tu_job.rounds_per_group, tu_gen_job_rows_for(slot));
@@ -5851,7 +5851,7 @@ private:
                     static int last_pick_task = -1;
                     const int cur_pick_task = tu_pick->task ? tu_pick->task->id : -1;
                     if (slot.id != last_skip_slot || slot.task->id != last_skip_task || cur_pick_task != last_pick_task) {
-                        LOG_WRN("[scheduler] pre_decode_skip_reader: t_us=%" PRId64 " skipped_slot=%d skipped_task=%d skipped_rem=%d tu_pick_slot=%d tu_pick_task=%d tu_job_active=%d\n",
+                        LOG_TRC("[scheduler] pre_decode_skip_reader: t_us=%" PRId64 " skipped_slot=%d skipped_task=%d skipped_rem=%d tu_pick_slot=%d tu_pick_task=%d tu_job_active=%d\n",
                                 ggml_time_us(), slot.id, slot.task->id, tu_remaining(slot),
                                 tu_pick->id, cur_pick_task, (int) tu_job.active);
                         last_skip_slot = slot.id;
@@ -6263,7 +6263,7 @@ private:
                         uint32_t room = llama_kv_room(ctx_tgt, slot.id);
                         if (n_add > 0 && (uint64_t) n_add > room && llama_kv_compact_seq(ctx_tgt, slot.id, (uint32_t) n_add)) {
                             room = llama_kv_room(ctx_tgt, slot.id);
-                            LOG_WRN("[scheduler] kv_compact_prefix: t_us=%" PRId64 " slot=%d cached=%d n_add=%d room=%u\n",
+                            LOG_TRC("[scheduler] kv_compact_prefix: t_us=%" PRId64 " slot=%d cached=%d n_add=%d room=%u\n",
                                     ggml_time_us(), slot.id, slot.prompt.n_tokens(), n_add, room);
                         }
                         if (kv_pack && n_add > 0 && (uint64_t) n_add > room) {
@@ -6294,7 +6294,7 @@ private:
                                 if ((uint64_t) n_add > room && llama_kv_compact_seq(ctx_tgt, slot.id, (uint32_t) n_add)) {
                                     room = llama_kv_room(ctx_tgt, slot.id);
                                 }
-                                LOG_WRN("[scheduler] kv_pack: t_us=%" PRId64 " slot=%d moved=%u cells of %zu sequences in %.1f ms, n_add=%d room=%u\n",
+                                LOG_TRC("[scheduler] kv_pack: t_us=%" PRId64 " slot=%d moved=%u cells of %zu sequences in %.1f ms, n_add=%d room=%u\n",
                                         ggml_time_us(), slot.id, moved, seqs.size(), (ggml_time_us() - t0)/1000.0, n_add, room);
                             }
                         }
@@ -6357,14 +6357,14 @@ private:
                                 if (sv == 2) {
                                     pending += (int64_t) n_was;
                                     started  = true;
-                                    LOG_WRN("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d saving=%zu in the background for_slot=%d n_add=%d free=%u\n",
+                                    LOG_TRC("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d saving=%zu in the background for_slot=%d n_add=%d free=%u\n",
                                             ggml_time_us(), s->id, n_was, slot.id, n_add, llama_kv_n_free(ctx_tgt));
                                     continue;
                                 }
                                 if (saved) {
                                     prompt_cache->update();
                                 } else if (k >= n_shorter) {
-                                    LOG_WRN("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d kept=%zu for_slot=%d: the prompt cache did not take it\n",
+                                    LOG_TRC("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d kept=%zu for_slot=%d: the prompt cache did not take it\n",
                                             ggml_time_us(), s->id, n_was, slot.id);
                                     continue;
                                 }
@@ -6373,14 +6373,14 @@ private:
                                 if ((uint64_t) n_add > room && llama_kv_compact_seq(ctx_tgt, slot.id, (uint32_t) n_add)) {
                                     room = llama_kv_room(ctx_tgt, slot.id);
                                 }
-                                LOG_WRN("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d cleared=%zu%s for_slot=%d n_add=%d room=%u free=%u\n",
+                                LOG_TRC("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d cleared=%zu%s for_slot=%d n_add=%d room=%u free=%u\n",
                                         ggml_time_us(), s->id, n_was, saved ? " (saved)" : "", slot.id, n_add, room, llama_kv_n_free(ctx_tgt));
                             }
                             // [TAG_CACHE_BG_SAVE] still short while conversations are being saved: the prompt waits for their cells
                             // (polled at every round's start) and the other slots go on; it is not refused meanwhile
                             if (pending > 0 && ((uint64_t) n_add > room || admit_short())) {
                                 if (started) {
-                                    LOG_WRN("[scheduler] kv_evict_wait: t_us=%" PRId64 " slot=%d n_add=%d free=%u pending=%" PRId64 "\n",
+                                    LOG_TRC("[scheduler] kv_evict_wait: t_us=%" PRId64 " slot=%d n_add=%d free=%u pending=%" PRId64 "\n",
                                             ggml_time_us(), slot.id, n_add, llama_kv_n_free(ctx_tgt), pending);
                                 }
                                 return;
@@ -6398,7 +6398,7 @@ private:
                         if (kv_admit && n_add > 0 && n_free != UINT32_MAX) {
                             const int64_t need = admit_need();
                             if ((int64_t) n_free < need) {
-                                LOG_WRN("[scheduler] kv_admit_refused: t_us=%" PRId64 " slot=%d id_task=%d n_add=%d need=%" PRId64 " free=%u\n",
+                                LOG_TRC("[scheduler] kv_admit_refused: t_us=%" PRId64 " slot=%d id_task=%d n_add=%d need=%" PRId64 " free=%u\n",
                                         ggml_time_us(), slot.id, slot.task->id, n_add, need, n_free);
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size: %d new tokens do not fit "
@@ -6632,7 +6632,7 @@ private:
 
                     if (n_tokens_cur > 0) {
                         slot.tu_last_read_seq = ++tu_read_seq;
-                        LOG_WRN("[scheduler] pre_decode_prompt: t_us=%" PRId64 " slot=%d id_task=%d target=%s to_job=%d tu_fill=%d fill_only=%d gen_slots=%zu added=%d prompt_pos=%d/%d batch_size=%d batch_tu_size=%d pos_min=%d pos_max=%d\n",
+                        LOG_TRC("[scheduler] pre_decode_prompt: t_us=%" PRId64 " slot=%d id_task=%d target=%s to_job=%d tu_fill=%d fill_only=%d gen_slots=%zu added=%d prompt_pos=%d/%d batch_size=%d batch_tu_size=%d pos_min=%d pos_max=%d\n",
                                 ggml_time_us(), slot.id, slot.task->id, to_job ? "batch_tu" : "batch",
                                 (int) to_job, (int) tu_fill, (int) fill_only, generating.size(),
                                 (int) n_tokens_cur, slot.prompt.n_tokens(), slot.task->n_tokens(),
@@ -6667,7 +6667,7 @@ private:
                 dec_step_count++;
             }
             if (has_prompt || dec_step_count <= 3 || (dec_step_count % 10 == 0)) {
-                LOG_WRN("[scheduler] pre_decode_summary: t_us=%" PRId64 " gen_slots=%zu tu_engaged=%d tu_job_active=%d tu_pick=%d tu_fill=%d fill_only=%d batch_size=%d s0_dec=%d s0_p=%d s1_dec=%d s1_p=%d batch_tu_size=%d dec_step=%d\n",
+                LOG_TRC("[scheduler] pre_decode_summary: t_us=%" PRId64 " gen_slots=%zu tu_engaged=%d tu_job_active=%d tu_pick=%d tu_fill=%d fill_only=%d batch_size=%d s0_dec=%d s0_p=%d s1_dec=%d s1_p=%d batch_tu_size=%d dec_step=%d\n",
                         ggml_time_us(), generating.size(), (int) tu_engaged, (int) tu_job.active,
                         tu_pick ? tu_pick->id : -1, (int) tu_fill, (int) fill_only,
                         batch.size(), s0_dec, s0_p, s1_dec, s1_p, batch_tu.size(), dec_step_count);
@@ -6918,7 +6918,7 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
-                LOG_WRN("[scheduler] prompt_done: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d prompt_ms=%.2f first_tok=%d\n",
+                LOG_TRC("[scheduler] prompt_done: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d prompt_ms=%.2f first_tok=%d\n",
                         t_now, slot.task ? slot.task->id : -1, slot.id,
                         slot.task ? slot.task->n_tokens() : 0, (int) slot.stats.n_prompt_cached,
                         (double) slot.stats.t_prompt_ms(), (int) id);

@@ -1127,6 +1127,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // query at position p sees keys at positions > p - n_swa, so a draft at pos0 >= n_end needs the rows from n_end - (n_swa - 1)
     std::vector<llama_pos>              plan_end;
     std::vector<std::vector<llama_pos>> plan_marks;
+    // a draft that already holds the prompt's prefix cannot take a jump in positions (llama_decode requires Y = X + 1),
+    // so from the prefix's end on every row is injected instead of only the window before each mark (-1: sparse plan)
+    std::vector<llama_pos>              plan_start;
     int32_t                             n_swa_dft = 0;
     std::vector<int64_t>                plan_rows_seen, plan_rows_injected; // per seq, since the plan was set (logged at begin)
 
@@ -1284,6 +1287,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             n_swa_dft = (e == nullptr || atoi(e) != 0) && llama_model_all_swa(model_dft) ? llama_model_n_swa(model_dft) : 0;
             plan_end.assign(n_seq, -1);
             plan_marks.assign(n_seq, {});
+            plan_start.assign(n_seq, -1);
             plan_rows_seen.assign(n_seq, 0);
             plan_rows_injected.assign(n_seq, 0);
         }
@@ -1321,6 +1325,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     (int) seq_id, plan_rows_injected[seq_id], plan_rows_seen[seq_id], (int) plan_end[seq_id], plan_marks[seq_id].size(), n_swa_dft - 1);
         }
         plan_end[seq_id] = -1;
+        plan_start[seq_id] = -1;
         plan_marks[seq_id].clear();
 
         const int32_t N = (int32_t) prompt.size();
@@ -1340,8 +1345,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n_swa_dft <= 0) {
             return;
         }
+        // a draft that already holds the prompt's prefix cannot take a jump in positions: drop what a target rollback
+        // removed, then inject every row from the prefix's end on, so the draft stays consecutive
+        auto * mem_dft = llama_get_memory(params.ctx_dft);
+        const llama_pos pos_tgt = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id);
+        llama_memory_seq_rm(mem_dft, seq_id, pos_tgt + 1, -1);
+
         plan_end[seq_id]   = n_end;
         plan_marks[seq_id] = marks;
+        plan_start[seq_id] = llama_memory_seq_pos_max(mem_dft, seq_id) >= 0 ? pos_tgt + 1 : -1;
         plan_rows_seen[seq_id]     = 0;
         plan_rows_injected[seq_id] = 0;
     }
@@ -1353,6 +1365,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const llama_pos end = plan_end[seq_id];
         if (end < 0) {
             return true;
+        }
+        // a resumed prompt: the draft continues where its prefix ends, so every row from there is injected
+        const llama_pos start = plan_start[seq_id];
+        if (start >= 0) {
+            return p >= start;
         }
         const llama_pos w = n_swa_dft - 1;
         if (p >= end - w) {
@@ -1440,6 +1457,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (rows.empty()) {
                 continue;
             }
+
+            // the draft cache cannot hold a gap (llama_decode requires Y = X + 1): a sequence that does not continue
+            // where the draft ends restarts there, its earlier rows are stale anyway
+            {
+                const llama_pos pos_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                const llama_pos pos_new = batch_in.pos[rows.front()];
+                if (pos_dft >= 0 && pos_new != pos_dft + 1) {
+                    LOG_WRN("%s: seq %d: the draft cache ends at %d, the next injected row is at %d - restarting the sequence\n",
+                            __func__, (int) seq_id, (int) pos_dft, (int) pos_new);
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+            }
+
             const int32_t n_keep = (int32_t) rows.size();
 
             for (int32_t offset = 0; offset < n_keep; offset += n_ubatch) {
