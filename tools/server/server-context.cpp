@@ -1,5 +1,6 @@
 #include "server-context.h"
 #include "ggml-rtimer.h"
+#include "server-ridgefill-sweep.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -12,6 +13,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: RidgeFill
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -370,11 +372,14 @@ struct server_slot {
 
     server_prompt prompt;
 
+    std::unique_ptr<server_ridgefill_sweep> ridgefill_sweep;
+    server_ridgefill_sweep_params ridgefill_sweep_params;
+
     // next: the prompt about to replace this slot's (nullptr: none). Checkpoints that cover tokens past its common prefix
     // with the slot's prompt are of no further use to the slot, so they are moved into the cache entry rather than copied
     // (a 27B hybrid checkpoint is ~150 MiB; two copies were most of a ~300 ms save); the rest are copied
     bool prompt_save(server_prompt_cache & prompt_cache, const server_tokens * next = nullptr) {
-        if (prompt.tokens.size() == 0) {
+        if (ridgefill_sweep || prompt.tokens.size() == 0) {
             return false;
         }
         // [TAG_CACHE_HOSTMEM] a short conversation is not saved: its re-read takes a few seconds, its save ~150 ms of the
@@ -592,6 +597,10 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        if (ridgefill_sweep) {
+            ridgefill_sweep->cancel(ctx_tgt, id);
+            ridgefill_sweep.reset();
+        }
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
@@ -710,6 +719,9 @@ struct server_slot {
     int32_t n_gen_last = 0;
 
     void reset() {
+        if (ridgefill_sweep) {
+            prompt_clear();
+        }
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
@@ -909,7 +921,7 @@ struct server_slot {
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
-            if (task->is_child()) {
+            if (ridgefill_sweep || task->is_child()) {
                 prompt_clear();
             }
 
@@ -1531,6 +1543,7 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+    uint64_t ridgefill_iteration = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1556,6 +1569,12 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        for (auto & slot : slots) {
+            if (slot.ridgefill_sweep) {
+                slot.prompt_clear();
+            }
+        }
+
         if (pipe_batch.token) {
             llama_batch_free(pipe_batch);
             pipe_batch = {};
@@ -4128,6 +4147,11 @@ private:
                         break;
                     }
 
+                    if (slot->prompt.n_filled > 0) {
+                        send_error(task, "Unable to save slot: it holds approximate RidgeFill rows", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
                     const int64_t t_start = ggml_time_us();
 
                     std::string filename = task.slot_action.filename;
@@ -5290,7 +5314,15 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            if (!params_base.ridgefill_path.empty()) {
+                for (int32_t i = off; i < off + n_tokens; ++i) {
+                    if (slots[batch.tokens[i].id_slot].ridgefill_sweep) {
+                        n_tokens = i == off ? 1 : i - off;
+                        break; // a final LATE output row must be submitted alone
+                    }
+                }
+            }
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -5966,6 +5998,103 @@ private:
         batch_tu.clear();
     }
 
+    void ridgefill_report_prompt(server_slot & slot, int32_t prefix, const std::vector<llama_pos> & rows,
+            int32_t window_begin = -1, int32_t window_end = -1) {
+        common_params selection = params_base;
+        const auto & tparams = slot.task->params;
+        selection.ridgefill_s1_window = tparams.ridgefill_s1_window;
+        selection.ridgefill_s1_factor = tparams.ridgefill_s1_factor;
+        selection.ridgefill_vtail = tparams.ridgefill_vtail;
+        selection.ridgefill_vtail_rows = tparams.ridgefill_vtail_rows;
+        selection.ridgefill_share = tparams.ridgefill_share;
+        selection.ridgefill_special_exact = tparams.ridgefill_special_exact;
+        selection.ridgefill_lexical = tparams.ridgefill_lexical;
+        selection.ridgefill_lexical_window = tparams.ridgefill_lexical_window;
+        selection.ridgefill_lexical_min_words = tparams.ridgefill_lexical_min_words;
+        selection.ridgefill_lexical_span_rows = tparams.ridgefill_lexical_span_rows;
+        selection.ridgefill_lexical_max_occurrences = tparams.ridgefill_lexical_max_occurrences;
+        selection.ridgefill_header_rows = tparams.ridgefill_header_rows;
+        selection.ridgefill_qattn_window_mode = tparams.ridgefill_qattn_window_mode;
+        selection.ridgefill_qattn_turn_cap = tparams.ridgefill_qattn_turn_cap;
+        common_ridgefill_sweep_report completed;
+        const bool extra_work = slot.ridgefill_sweep && (slot.ridgefill_sweep_params.s1 || slot.ridgefill_sweep_params.vtail);
+        if (extra_work) {
+            const auto & cost = slot.ridgefill_sweep->get_cost();
+            if (slot.ridgefill_sweep_params.s1) {
+                completed.s1_begin = slot.ridgefill_sweep->window_end() - slot.ridgefill_sweep_params.s1_window;
+                completed.s1_end = slot.ridgefill_sweep->window_end();
+                completed.s1_probe_kv_pairs = cost.s1_probe_kv_pairs;
+            }
+            completed.vtail_rows = cost.vtail_rows;
+        }
+        slot.stats.ridgefill = common_ridgefill_get_report(model_tgt, llama_init->ridgefill(), selection,
+                slot.task->tokens.get_tokens().data(), slot.task->n_tokens(), prefix, rows,
+                tparams.ridgefill ? tparams.ridgefill_mode : "off", window_begin, window_end,
+                slot.prompt.ridgefill_fill_start, std::min(prefix, slot.prompt.n_filled), extra_work ? &completed : nullptr, slot.ridgefill_sweep ? &slot.ridgefill_sweep->get_lexical() : nullptr);
+    }
+
+    bool ridgefill_sweep_prompt(server_slot & slot, int32_t & budget, int32_t capacity) {
+        auto step_params = slot.ridgefill_sweep_params;
+        step_params.n_batch = std::min(step_params.n_batch, capacity);
+        auto result = server_ridgefill_sweep_result::pending;
+        const int32_t initial_budget = budget;
+        const char * initial_phase = slot.ridgefill_sweep->phase_name();
+        const int64_t started = ggml_time_us();
+        int32_t steps = 0, physical_rows = 0;
+        while (budget > 0) {
+            int32_t charged;
+            try {
+                charged = slot.ridgefill_sweep->next_work(ctx_tgt, slot.id, step_params, capacity);
+                if (charged > budget) { break; }
+                const char * phase = slot.ridgefill_sweep->phase_name();
+                const int32_t cursor = slot.ridgefill_sweep->cursor();
+                const int32_t before = std::min(slot.ridgefill_sweep->lower_progress(), slot.task->n_tokens() - 1);
+                metrics_pre_decode();
+                queue_tasks.yield_to_queue([&]() {
+                    result = server_ridgefill_sweep_step(*slot.ridgefill_sweep, ctx_tgt, slot.id,
+                            slot.task->tokens.get_tokens().data(), slot.prompt.ridgefill_rows, step_params);
+                });
+                const int32_t after = std::min(slot.ridgefill_sweep->lower_progress(), slot.task->n_tokens() - 1);
+                metrics_queue_prompt(after - before);
+                slot.stats.n_prompt_processed += after - before;
+                slot.stats.update_prompt_last();
+                budget -= charged;
+                ++steps;
+                physical_rows += slot.ridgefill_sweep->step_tokens();
+                if (result != server_ridgefill_sweep_result::pending && result != server_ridgefill_sweep_result::ready) {
+                    throw std::runtime_error("RidgeFill: unexpected non-deferred sweep result");
+                }
+                SLT_DBG(slot, "RidgeFill step iteration=%" PRIu64 " phase=%s cursor=%d next=%s cursor_next=%d rows=%d charged=%d remaining=%d\n",
+                        ridgefill_iteration, phase, cursor, slot.ridgefill_sweep->phase_name(), slot.ridgefill_sweep->cursor(),
+                        slot.ridgefill_sweep->step_tokens(), charged, budget);
+                if (result == server_ridgefill_sweep_result::ready) { break; }
+            } catch (const std::exception & error) {
+                send_error(slot, error.what(), ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+        }
+        if (steps > 0) {
+            SLT_INF(slot, "RidgeFill chunk iteration=%" PRIu64 " steps=%d rows=%d charged=%d remaining=%d phase=%s next=%s elapsed_ms=%.3f\n",
+                    ridgefill_iteration, steps, physical_rows, initial_budget - budget, budget, initial_phase,
+                    slot.ridgefill_sweep->phase_name(), 1e-3 * (ggml_time_us() - started));
+        }
+        if (result != server_ridgefill_sweep_result::ready) {
+            if (slot.task->params.stream && slot.task->params.return_progress) { send_partial_response(slot, {}, true); }
+            return false;
+        }
+
+        slot.prompt.ridgefill_rows = slot.ridgefill_sweep->get_rows();
+        const bool question_mass = slot.ridgefill_sweep_params.qattn_share > 0;
+        ridgefill_report_prompt(slot, slot.ridgefill_sweep_params.n_prefix, slot.prompt.ridgefill_rows,
+                question_mass ? slot.ridgefill_sweep->window_begin() : -1, question_mass ? slot.ridgefill_sweep->window_end() : -1);
+        while (slot.prompt.n_tokens() < slot.task->n_tokens() - 1) {
+            slot.prompt.tokens.push_back(slot.task->tokens[slot.prompt.n_tokens()]);
+        }
+        SLT_INF(slot, "RidgeFill: question sweep complete, exact prefix rows %zu, final token deferred\n", slot.prompt.ridgefill_rows.size());
+        return true;
+    }
+
     void pre_decode() {
         // a slot held for a context shift waits until the job ends
         if (!tu_job.active) {
@@ -6020,6 +6149,11 @@ private:
                 n_discard = std::clamp(n_discard, 0, std::max(0, n_left - 1));
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
+
+                // the shifted positions are below the end of the filled prompt
+                if (!params_base.ridgefill_path.empty()) {
+                    llama_ridgefill_seq_set(ctx_tgt, slot.id, 0);
+                }
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
@@ -6250,6 +6384,9 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        int32_t ridgefill_budget = std::max(0, n_batch - batch.size());
+        const int32_t ridgefill_capacity = ridgefill_budget;
+        if (!params_base.ridgefill_path.empty()) { ++ridgefill_iteration; }
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -6704,6 +6841,152 @@ private:
                             common_speculative_reset_state(spec.get(), slot.id);
                         }
 
+                        if (!params_base.ridgefill_path.empty()) {
+                            const auto & tparams = slot.task->params;
+                            const std::string mode = tparams.ridgefill ? tparams.ridgefill_mode : "off";
+                            auto * rf = llama_init->ridgefill();
+                            if (mode != "off" && tparams.ridgefill_tail > 0 && tparams.ridgefill_tail < llama_ridgefill_tail_min(rf)) {
+                                send_error(slot, "ridgefill_tail is below this projector's tail_min", ERROR_TYPE_INVALID_REQUEST);
+                                slot.release();
+                                return;
+                            }
+
+                            // a prompt that needs outputs before its tail cannot be filled
+                            const int32_t p_fill = tparams.ridgefill && !slot.need_embd() && !input_tokens.has_mtmd ?
+                                common_ridgefill_p_end(params_base, slot.task->n_tokens(), tparams.ridgefill_tail, mode) : 0;
+                            const bool extra_sweep = mode != "off" && (tparams.ridgefill_s1_window > 0 || tparams.ridgefill_vtail);
+                            // a prompt below min_prompt has no fill (p_fill == 0) and runs exact, so it needs no sweep checks
+                            if (extra_sweep && p_fill > 0) {
+                                try {
+                                    char architecture[32] = {};
+                                    if (llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) <= 0 || std::string(architecture) != "qwen35") {
+                                        throw std::invalid_argument("RidgeFill: S1/vtail two-sweep prefill supports qwen35 only");
+                                    }
+                                    common_params selection = params_base;
+                                    selection.ridgefill_mode = mode;
+                                    selection.ridgefill_s1_window = tparams.ridgefill_s1_window;
+                                    selection.ridgefill_s1_factor = tparams.ridgefill_s1_factor;
+                                    selection.ridgefill_vtail = tparams.ridgefill_vtail;
+                                    selection.ridgefill_vtail_rows = tparams.ridgefill_vtail_rows;
+                                    selection.ridgefill_header_rows = tparams.ridgefill_header_rows;
+                                    selection.n_batch = llama_n_batch(ctx_tgt);
+                                    if (slot.need_embd() || input_tokens.has_mtmd) {
+                                        throw std::invalid_argument("RidgeFill: S1/vtail does not support embeddings or multimodal prompts");
+                                    }
+                                    common_ridgefill_validate_sweep(selection, slot.task->n_tokens(), p_fill, slot.task->n_tokens(), llama_n_ubatch(ctx_tgt));
+                                    if (tparams.ridgefill_vtail && tparams.ridgefill_vtail_rows >= slot.task->n_tokens() - p_fill) {
+                                        throw std::invalid_argument("RidgeFill vtail: calibration would consume the deferred final token; reduce ridgefill_vtail_rows");
+                                    }
+                                } catch (const std::exception & error) {
+                                    send_error(slot, error.what(), ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
+                            }
+                            const bool use_sweep = p_fill > 0 && mode == "quality+qattn" && (params_base.ridgefill_qattn_share > 0 || extra_sweep);
+                            if (use_sweep && (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                                    slot.task->is_parent() || slot.task->is_child() || slot.can_speculate() || !slot.lora.empty())) {
+                                send_error(slot, "RidgeFill quality+qattn requires an independent text completion without speculative decoding or LoRA", ERROR_TYPE_INVALID_REQUEST);
+                                slot.release();
+                                return;
+                            }
+                            std::vector<llama_pos> rows;
+                            if (p_fill > 0 && mode != "speed") {
+                                try {
+                                    common_params selection = params_base;
+                                    selection.ridgefill_s1_window = tparams.ridgefill_s1_window;
+                                    selection.ridgefill_s1_factor = tparams.ridgefill_s1_factor;
+                                    selection.ridgefill_vtail = tparams.ridgefill_vtail;
+                                    selection.ridgefill_vtail_rows = tparams.ridgefill_vtail_rows;
+                                    selection.ridgefill_share = tparams.ridgefill_share;
+                                    selection.ridgefill_special_exact = tparams.ridgefill_special_exact;
+                                    selection.ridgefill_lexical = tparams.ridgefill_lexical;
+                                    selection.ridgefill_lexical_window = tparams.ridgefill_lexical_window;
+                                    selection.ridgefill_lexical_min_words = tparams.ridgefill_lexical_min_words;
+                                    selection.ridgefill_lexical_span_rows = tparams.ridgefill_lexical_span_rows;
+                                    selection.ridgefill_lexical_max_occurrences = tparams.ridgefill_lexical_max_occurrences;
+                                    selection.ridgefill_header_rows = tparams.ridgefill_header_rows;
+                                    selection.ridgefill_qattn_window_mode = tparams.ridgefill_qattn_window_mode;
+                                    selection.ridgefill_qattn_turn_cap = tparams.ridgefill_qattn_turn_cap;
+                                    rows = common_ridgefill_rows(selection, rf, input_tokens.get_tokens().data(), p_fill, mode);
+                                } catch (const std::exception & error) {
+                                    send_error(slot, error.what(), ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
+                            }
+                            if (use_sweep) {
+                                // Question-selected rows depend on the whole prompt.
+                                slot.prompt_clear();
+                                n_past = 0;
+                                auto & sweep_params = slot.ridgefill_sweep_params;
+                                sweep_params = {};
+                                sweep_params.n_embd = llama_model_n_embd(model_tgt);
+                                sweep_params.n_tokens = slot.task->n_tokens();
+                                sweep_params.n_prefix = p_fill;
+                                sweep_params.n_batch = n_batch;
+                                sweep_params.split = llama_ridgefill_split(rf);
+                                sweep_params.s1 = tparams.ridgefill_s1_window > 0;
+                                sweep_params.s1_window = tparams.ridgefill_s1_window;
+                                sweep_params.s1_factor = tparams.ridgefill_s1_factor;
+                                sweep_params.projector = rf;
+                                sweep_params.special_exact = tparams.ridgefill_special_exact;
+                                sweep_params.lexical = tparams.ridgefill_lexical;
+                                sweep_params.lexical_options = {tparams.ridgefill_lexical_window, tparams.ridgefill_lexical_min_words,
+                                        tparams.ridgefill_lexical_span_rows, tparams.ridgefill_lexical_max_occurrences};
+                                sweep_params.vtail = tparams.ridgefill_vtail;
+                                sweep_params.vtail_rows = tparams.ridgefill_vtail_rows;
+                                sweep_params.qattn_share = params_base.ridgefill_qattn_share;
+                                sweep_params.qattn_window = params_base.ridgefill_qattn_window;
+                                sweep_params.qattn_window_mode = tparams.ridgefill_qattn_window_mode;
+                                sweep_params.qattn_turn_cap = tparams.ridgefill_qattn_turn_cap;
+                                sweep_params.qattn_blind = params_base.ridgefill_qattn_blind;
+                                sweep_params.defer_last_token = true;
+                                slot.ridgefill_sweep = std::make_unique<server_ridgefill_sweep>();
+                            }
+                            const int32_t vtail_rows = mode != "off" && tparams.ridgefill_vtail ? std::min(tparams.ridgefill_vtail_rows, slot.task->n_tokens() - p_fill) : 0;
+                            const int32_t cached_fill = std::min({slot.prompt.n_filled, p_fill, n_past});
+                            if (cached_fill > 0 && (slot.prompt.ridgefill_mode != mode || slot.prompt.ridgefill_vtail_rows != vtail_rows ||
+                                    !std::equal(slot.prompt.ridgefill_rows.begin(), std::lower_bound(slot.prompt.ridgefill_rows.begin(), slot.prompt.ridgefill_rows.end(), cached_fill),
+                                                rows.begin(), std::lower_bound(rows.begin(), rows.end(), cached_fill)))) {
+                                n_past = 0;
+                            }
+
+                            // A changed fill boundary can reuse only the common approximate prefix.
+                            if (slot.prompt.n_filled > 0 && slot.prompt.n_filled != p_fill && n_past > std::min(slot.prompt.n_filled, p_fill)) {
+                                const int32_t keep = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? 0 : std::min(slot.prompt.n_filled, p_fill);
+                                SLT_INF(slot, "RidgeFill: cached tokens up to %d are filled, reusing %d of %d cached tokens\n",
+                                        slot.prompt.n_filled, keep, n_past);
+                                n_past = keep;
+                            }
+
+                            const int32_t retained_end = std::min(slot.prompt.n_filled, n_past);
+                            const int32_t retained_start = std::min(slot.prompt.ridgefill_fill_start, retained_end);
+                            slot.prompt.ridgefill_fill_start = p_fill > n_past && retained_start == retained_end ? n_past : retained_start;
+                            slot.prompt.n_filled = p_fill > n_past ? p_fill : retained_end;
+                            slot.stats.n_prompt_filled = std::max(0, p_fill - n_past);
+                            slot.prompt.ridgefill_mode = mode;
+                            slot.prompt.ridgefill_vtail_rows = vtail_rows;
+                            slot.prompt.ridgefill_rows = rows;
+                            if (!use_sweep) { ridgefill_report_prompt(slot, p_fill, rows); }
+
+                            llama_ridgefill_seq_set(ctx_tgt, slot.id, p_fill > n_past ? p_fill : 0);
+                            if (p_fill > n_past) {
+                                if (llama_ridgefill_set_alpha(ctx_tgt, params_base.ridgefill_alpha) < 0 ||
+                                        llama_ridgefill_seq_set_rows(ctx_tgt, slot.id, rows.data(), rows.size()) < 0) {
+                                    send_error(slot, "RidgeFill: alpha or quality exact rows were refused", ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
+                            }
+
+                            if (p_fill > n_past) {
+                                SLT_INF(slot, "RidgeFill: filling prompt tokens [%d, %d) of %d, exact tail %d, mode %s, exact prefix rows %zu\n",
+                                        n_past, p_fill, slot.task->n_tokens(), slot.task->n_tokens() - p_fill, mode.c_str(), rows.size());
+                            }
+                        }
+
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -6749,6 +7032,14 @@ private:
                         }
                     } // end of SLOT_STATE_STARTED
 
+                    if (slot.ridgefill_sweep) {
+                        ridgefill_budget = std::min(ridgefill_budget, n_batch - batch.size());
+                        const int32_t before = ridgefill_budget;
+                        const bool ready = ridgefill_sweep_prompt(slot, ridgefill_budget, ridgefill_capacity);
+                        n_batch = std::max(batch.size(), n_batch - (before - ridgefill_budget));
+                        if (!ready) { return; }
+                    }
+
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
                         if (pb.size() + slot.task->n_tokens() > n_batch) {
@@ -6765,7 +7056,9 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    slot.mem.seq_rm(slot.id, p0, -1);
+                    if (!slot.ridgefill_sweep) {
+                        slot.mem.seq_rm(slot.id, p0, -1);
+                    }
 
                     // [TAG_KV_EVICT_IDLE] in a unified cache a prompt keeps its window tight only while its cells stay one run: the
                     // cells after the slot's last must be free, or a free run must hold the whole prompt when the slot starts empty.
@@ -6969,7 +7262,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !slot.ridgefill_sweep;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -7414,6 +7707,10 @@ private:
             }
 
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                if (slot.ridgefill_sweep) {
+                    slot.ridgefill_sweep->finish_external_tail(ctx_tgt, slot.id);
+                    slot.ridgefill_sweep.reset();
+                }
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch_view);
@@ -7831,6 +8128,12 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    for (auto & slot : impl->slots) {
+        if (slot.ridgefill_sweep && slot.is_processing()) {
+            impl->send_error(slot, "RidgeFill quality+qattn: server is shutting down", ERROR_TYPE_SERVER);
+            slot.release();
+        }
+    }
 }
 
 void server_context::terminate() {
@@ -8302,6 +8605,26 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
         { "tu",                          tu }, // two-user scheduling, the effective values
     };
+
+    if (!params.ridgefill_path.empty() && params.ridgefill_mode != "off") {
+        props["ridgefill"] = json {
+            { "projector", params.ridgefill_path }, { "mode", params.ridgefill_mode },
+            { "tail", params.ridgefill_tail }, { "min_prompt", params.ridgefill_min_prompt },
+            { "share", params.ridgefill_share }, { "digits", params.ridgefill_digits }, { "alpha", params.ridgefill_alpha },
+            { "qattn_share", params.ridgefill_qattn_share }, { "qattn_window", params.ridgefill_qattn_window },
+            { "qattn_blind", params.ridgefill_qattn_blind },
+            { "lexical", params.ridgefill_lexical },
+            { "lexical_window", params.ridgefill_lexical_window },
+            { "lexical_min_words", params.ridgefill_lexical_min_words },
+            { "lexical_span_rows", params.ridgefill_lexical_span_rows },
+            { "lexical_max_occurrences", params.ridgefill_lexical_max_occurrences },
+            { "special_exact", params.ridgefill_special_exact }, { "header_rows", params.ridgefill_header_rows },
+            { "qattn_window_mode", params.ridgefill_qattn_window_mode }, { "qattn_turn_cap", params.ridgefill_qattn_turn_cap },
+            { "s1_window", params.ridgefill_s1_window }, { "s1_factor", params.ridgefill_s1_factor },
+            { "vtail", params.ridgefill_vtail }, { "vtail_rows", params.ridgefill_vtail_rows },
+            { "stream_projector", params.ridgefill_stream_projector },
+        };
+    }
     if (params.use_jinja) {
         if (!tmpl_tools.empty()) {
             props["chat_template_tool_use"] = tmpl_tools;

@@ -12,6 +12,13 @@
 #ifndef _WIN32
 #include <sys/mman.h>
 #endif
+
+#include "../src/llama-ext.h"
+#include "../src/unicode.h"
+#include "../src/llama-model.h"
+#include "../src/llama-ridgefill.h"
+#include "json.h"
+
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -36,6 +43,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -1288,6 +1296,10 @@ struct common_init_result::impl {
     common_threadpools threadpools;
 
     llama_model_ptr   model;
+
+    // must outlive the context
+    std::unique_ptr<llama_ridgefill, decltype(&llama_ridgefill_free)> ridgefill { nullptr, llama_ridgefill_free };
+
     llama_context_ptr context;
 
     std::vector<llama_adapter_lora_ptr> lora;
@@ -1301,8 +1313,50 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> backend_topk_seq_config;
 };
 
+static void common_ridgefill_check_speculative(const common_params & params) {
+    if (params.ridgefill_path.empty()) { return; }
+    const bool dflash = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
+    // [RIDGEFILL+BWE] DFlash2 reads the target's layer inputs; RidgeFill only perturbs the filled prompt rows and leaves
+    // decode exact, so a DFlash2 draft (-md + --spec-type draft-dflash) is allowed to coexist with the projector.
+    if (params.speculative.has_dft() && !dflash) {
+        throw std::invalid_argument("RidgeFill: --model-draft (-md) is not supported; remove --model-draft or --ridgefill");
+    }
+    if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+        throw std::invalid_argument("RidgeFill: built-in MTP (--spec-type draft-mtp) is not supported; use --spec-type none or remove --ridgefill");
+    }
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    try {
+        common_ridgefill_check_speculative(params);
+    } catch (const std::invalid_argument & error) {
+        COM_ERR("%s\n", error.what());
+        return;
+    }
+    if (!params.ridgefill_path.empty()) {
+        if (params.split_mode == LLAMA_SPLIT_MODE_ROW) {
+            COM_ERR("%s", "RidgeFill does not support --split-mode row; use --split-mode layer\n");
+            return;
+        }
+        if (!params.lora_adapters.empty()) {
+            COM_ERR("%s", "RidgeFill does not support LoRA (--lora)\n");
+            return;
+        }
+        if (!params.control_vectors.empty()) {
+            COM_ERR("%s", "RidgeFill does not support control vectors (--control-vector)\n");
+            return;
+        }
+        if (params.embedding) {
+            COM_ERR("%s", "RidgeFill does not support embeddings (--embeddings)\n");
+            return;
+        }
+        if (params.n_cache_reuse != 0) {
+            COM_ERR("%s", "RidgeFill does not support --cache-reuse; set --cache-reuse 0\n");
+            return;
+        }
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
@@ -1430,6 +1484,51 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    if (!params.ridgefill_path.empty()) {
+        if (cparams.embeddings) {
+            COM_ERR("%s", "RidgeFill does not support embeddings enabled by the model\n");
+            pimpl->context.reset();
+            return;
+        }
+
+        if (params.ridgefill_mode != "off" && (params.ridgefill_s1_window > 0 || params.ridgefill_vtail) && model->arch != LLM_ARCH_QWEN35) {
+            COM_ERR("%s", "RidgeFill: S1/vtail two-sweep prefill supports qwen35 only\n");
+            pimpl->context.reset();
+            return;
+        }
+        pimpl->ridgefill.reset(params.ridgefill_stream_projector ? llama_ridgefill_init_streamed(model, params.ridgefill_path.c_str()) :
+                llama_ridgefill_init(model, params.ridgefill_path.c_str()));
+        if (!pimpl->ridgefill) {
+            COM_ERR("failed to load RidgeFill projector '%s'\n", params.ridgefill_path.c_str());
+            pimpl->context.reset();
+            return;
+        }
+
+        try {
+            common_ridgefill_resolve(params, pimpl->ridgefill.get());
+        } catch (const std::exception & error) {
+            COM_ERR("RidgeFill: %s\n", error.what());
+            pimpl->context.reset();
+            return;
+        }
+        if (!pimpl->ridgefill->trim_kv_override) { pimpl->ridgefill->trim_kv = params.ridgefill_trim_kv; }
+        COM_INF("RidgeFill: trim K/V %s\n", pimpl->ridgefill->trim_kv ? "on" : "off");
+        if (llama_set_ridgefill(lctx, pimpl->ridgefill.get()) < 0) {
+            COM_ERR("%s", "RidgeFill: the compute buffers of the RidgeFill graphs do not fit on this device; "
+                    "reduce the context, batch or ubatch size, or run without --ridgefill\n");
+            pimpl->context.reset();
+            return;
+        }
+        if (params.ridgefill_mode != "off" && llama_ridgefill_set_alpha(lctx, params.ridgefill_alpha) < 0) {
+            COM_ERR("%s", "RidgeFill: --ridgefill-alpha was refused\n");
+            pimpl->context.reset();
+            return;
+        }
+        COM_INF("RidgeFill: %s, mode %s, split %d, exact tail %d, min prompt %d\n",
+                llama_ridgefill_desc(pimpl->ridgefill.get()), params.ridgefill_mode.c_str(),
+                llama_ridgefill_split(pimpl->ridgefill.get()), params.ridgefill_tail, params.ridgefill_min_prompt);
+    }
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -1441,6 +1540,10 @@ llama_model * common_init_result::model() {
 
 llama_context * common_init_result::context() {
     return pimpl->context.get();
+}
+
+llama_ridgefill * common_init_result::ridgefill() {
+    return pimpl->ridgefill.get();
 }
 
 common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
@@ -1702,6 +1805,727 @@ void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, lla
     if (ctx_dft) {
         common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
     }
+}
+
+int32_t common_ridgefill_p_end(const common_params & params, int32_t n_prompt, int32_t n_tail, const std::string & mode) {
+    if (n_tail <= 0) {
+        n_tail = params.ridgefill_tail;
+    }
+
+    if (params.ridgefill_path.empty() || (mode.empty() ? params.ridgefill_mode : mode) == "off" || n_prompt < params.ridgefill_min_prompt) {
+        return 0;
+    }
+    if (n_tail <= 0) { throw std::invalid_argument("RidgeFill: projector tail_default has not been resolved"); }
+    return std::max(0, n_prompt - n_tail);
+}
+
+bool common_ridgefill_mode_valid(const std::string & mode) {
+    return mode == "off" || mode == "speed" || mode == "quality" || mode == "quality+qattn";
+}
+
+void common_ridgefill_set_option(common_params & params, const std::string & option, const std::string & value) {
+    auto number = [&]() {
+        size_t end = 0;
+        float result;
+        try {
+            result = std::stof(value, &end);
+        } catch (const std::exception &) {
+            throw std::invalid_argument(option + " must be finite and in [0, 1]");
+        }
+        if (end != value.size() || !std::isfinite(result) || result < 0 || result > 1) {
+            throw std::invalid_argument(option + " must be finite and in [0, 1]");
+        }
+        return result;
+    };
+    if (option == "--ridgefill-mode") {
+        if (!common_ridgefill_mode_valid(value)) {
+            throw std::invalid_argument("--ridgefill-mode must be off, speed, quality or quality+qattn");
+        }
+        params.ridgefill_mode = value;
+    } else if (option == "--ridgefill-qattn-window-mode" || option == "--qattn-window-mode") {
+        if (value != "last" && value != "turn") { throw std::invalid_argument(option + " must be last or turn"); }
+        params.ridgefill_qattn_window_mode = value;
+    } else if (option == "--ridgefill-header-rows") {
+        size_t end = 0;
+        int result;
+        try { result = std::stoi(value, &end); }
+        catch (const std::exception &) { throw std::invalid_argument(option + " must be a nonnegative integer"); }
+        if (end != value.size() || result < 0) { throw std::invalid_argument(option + " must be a nonnegative integer"); }
+        params.ridgefill_header_rows = result;
+    } else if (option == "--ridgefill-s1-factor") {
+        size_t end = 0;
+        double factor;
+        try { factor = std::stod(value, &end); }
+        catch (const std::exception &) { throw std::invalid_argument(option + " must be finite and nonnegative"); }
+        if (end != value.size() || !std::isfinite(factor) || factor < 0) {
+            throw std::invalid_argument(option + " must be finite and nonnegative");
+        }
+        params.ridgefill_s1_factor = factor;
+    } else if (option == "--ridgefill-s1-window" || option == "--ridgefill-vtail-rows") {
+        size_t end = 0;
+        int count;
+        const int minimum = option == "--ridgefill-s1-window" ? 0 : 1;
+        try { count = std::stoi(value, &end); }
+        catch (const std::exception &) { throw std::invalid_argument(option + " has an invalid row count"); }
+        if (end != value.size() || count < minimum) { throw std::invalid_argument(option + " has an invalid row count"); }
+        if (option == "--ridgefill-s1-window") { params.ridgefill_s1_window = count; }
+        else { params.ridgefill_vtail_rows = count; }
+    } else if (option == "--ridgefill-trim-kv") {
+        if (value != "on" && value != "off") { throw std::invalid_argument(option + " must be on or off"); }
+        params.ridgefill_trim_kv = value == "on";
+    } else if (option == "--ridgefill-stream-projector") {
+        if (value != "on" && value != "off") { throw std::invalid_argument(option + " must be on or off"); }
+        params.ridgefill_stream_projector = value == "on";
+    } else if (option == "--ridgefill-alpha") {
+        params.ridgefill_alpha = number();
+    } else if (option == "--ridgefill-share") {
+        params.ridgefill_share = number();
+    } else if (option == "--ridgefill-qattn-share") {
+        params.ridgefill_qattn_share = number();
+    } else if (option == "--ridgefill-digits" || option == "--ridgefill-qattn-blind" || option == "--ridgefill-special-exact" || option == "--ridgefill-vtail" || option == "--ridgefill-lexical") {
+        if (value != "on" && value != "off") { throw std::invalid_argument(option + " must be on or off"); }
+        if (option == "--ridgefill-digits") {
+            params.ridgefill_digits = value == "on";
+        } else if (option == "--ridgefill-lexical") {
+            params.ridgefill_lexical = value == "on";
+        } else if (option == "--ridgefill-vtail") {
+            params.ridgefill_vtail = value == "on";
+        } else if (option == "--ridgefill-special-exact") {
+            params.ridgefill_special_exact = value == "on";
+        } else {
+            params.ridgefill_qattn_blind = value == "on";
+        }
+    } else if (option == "--ridgefill-lexical-window" || option == "--ridgefill-lexical-min-words" ||
+            option == "--ridgefill-lexical-span-rows" || option == "--ridgefill-lexical-max-occurrences") {
+        size_t end = 0;
+        int result = 0;
+        try { result = std::stoi(value, &end); }
+        catch (const std::exception &) { throw std::invalid_argument(option + " must be an integer in [1, 4096] (minimum words >= 2)"); }
+        if (end != value.size() || result < (option == "--ridgefill-lexical-min-words" ? 2 : 1) || result > 4096) {
+            throw std::invalid_argument(option + " must be an integer in [1, 4096] (minimum words >= 2)");
+        }
+        if (option == "--ridgefill-lexical-window") { params.ridgefill_lexical_window = result; }
+        if (option == "--ridgefill-lexical-min-words") { params.ridgefill_lexical_min_words = result; }
+        if (option == "--ridgefill-lexical-span-rows") { params.ridgefill_lexical_span_rows = result; }
+        if (option == "--ridgefill-lexical-max-occurrences") { params.ridgefill_lexical_max_occurrences = result; }
+    } else if (option == "--ridgefill-qattn-window" || option == "--ridgefill-tail" || option == "--ridgefill-qattn-turn-cap" || option == "--qattn-turn-cap") {
+        size_t end = 0;
+        int result;
+        try {
+            result = std::stoi(value, &end);
+        } catch (const std::exception &) {
+            throw std::invalid_argument(option + " must be a positive integer");
+        }
+        if (end != value.size() || result < 1) { throw std::invalid_argument(option + " must be a positive integer"); }
+        if (option == "--ridgefill-tail") {
+            params.ridgefill_tail = result;
+        } else if (option == "--ridgefill-qattn-turn-cap" || option == "--qattn-turn-cap") {
+            params.ridgefill_qattn_turn_cap = result;
+        } else {
+            params.ridgefill_qattn_window = result;
+        }
+    } else {
+        throw std::invalid_argument("unknown RidgeFill option " + option);
+    }
+}
+
+static void common_ridgefill_check_quality_alpha(const common_params & params, const std::string & mode) {
+    if ((mode == "quality" || mode == "quality+qattn") && params.ridgefill_alpha != 0) {
+        throw std::invalid_argument("RidgeFill: mode " + mode + " with nonzero --ridgefill-alpha requires the rho-scaled correction; use --ridgefill-alpha 0");
+    }
+}
+
+static void common_ridgefill_lexical_validate(const common_ridgefill_lexical_params & params);
+
+void common_ridgefill_validate_options(const common_params & params, const std::string & mode) {
+    common_ridgefill_check_speculative(params);
+    common_ridgefill_lexical_validate({params.ridgefill_lexical_window, params.ridgefill_lexical_min_words,
+            params.ridgefill_lexical_span_rows, params.ridgefill_lexical_max_occurrences});
+    const auto & selected_mode = mode.empty() ? params.ridgefill_mode : mode;
+    if (!common_ridgefill_mode_valid(selected_mode)) { throw std::invalid_argument("RidgeFill: invalid mode " + selected_mode); }
+    if (params.ridgefill_stream_projector && selected_mode != "off" && (selected_mode != "quality+qattn" ||
+            (params.ridgefill_qattn_share == 0 && params.ridgefill_s1_window == 0 && !params.ridgefill_vtail))) {
+        throw std::invalid_argument("RidgeFill: --ridgefill-stream-projector requires the quality+qattn server/scorer sweep");
+    }
+    if (params.ridgefill_lexical && selected_mode != "off" && selected_mode != "quality+qattn") {
+        throw std::invalid_argument("RidgeFill: --ridgefill-lexical requires the quality+qattn server/scorer sweep");
+    }
+    if (params.ridgefill_lexical && selected_mode != "off" && params.ridgefill_qattn_share == 0) {
+        throw std::invalid_argument("RidgeFill: --ridgefill-lexical requires positive --ridgefill-qattn-share for its exact-row budget");
+    }
+
+
+    if (params.ridgefill_header_rows < 0) { throw std::invalid_argument("RidgeFill: --ridgefill-header-rows must be nonnegative"); }
+    if (params.ridgefill_qattn_window_mode != "last" && params.ridgefill_qattn_window_mode != "turn") {
+        throw std::invalid_argument("RidgeFill: --ridgefill-qattn-window-mode must be last or turn");
+    }
+    if (selected_mode == "speed" && (params.ridgefill_special_exact || params.ridgefill_header_rows > 0)) {
+        throw std::invalid_argument("RidgeFill: --ridgefill-special-exact and --ridgefill-header-rows require quality or quality+qattn, not mode speed");
+    }
+    if (params.ridgefill_qattn_turn_cap <= 0) { throw std::invalid_argument("RidgeFill: --qattn-turn-cap must be positive"); }
+    if (selected_mode != "off" && params.ridgefill_qattn_window_mode == "turn") {
+        if (selected_mode != "quality+qattn") { throw std::invalid_argument("RidgeFill: --qattn-window-mode turn requires quality+qattn"); }
+        if (params.ridgefill_qattn_blind) { throw std::invalid_argument("RidgeFill: --qattn-window-mode turn does not support --ridgefill-qattn-blind"); }
+    }
+    if (params.ridgefill_s1_window < 0) { throw std::invalid_argument("RidgeFill: --ridgefill-s1-window must be nonnegative"); }
+    if (!std::isfinite(params.ridgefill_s1_factor) || params.ridgefill_s1_factor < 0) {
+        throw std::invalid_argument("RidgeFill: --ridgefill-s1-factor must be finite and nonnegative");
+    }
+    if (params.ridgefill_vtail_rows < 1) { throw std::invalid_argument("RidgeFill: --ridgefill-vtail-rows must be positive"); }
+    if (selected_mode != "off" && (params.ridgefill_s1_window > 0 || params.ridgefill_vtail)) {
+        if (selected_mode != "quality+qattn") {
+            throw std::invalid_argument("RidgeFill: S1/vtail requires the quality+qattn two-sweep flow");
+        }
+        if (params.speculative.need_n_rs_seq() > 0) {
+            throw std::invalid_argument("RidgeFill: S1/vtail does not support recurrent rollback snapshots (n_rs_seq > 0)");
+        }
+        if (params.attention_type == LLAMA_ATTENTION_TYPE_NON_CAUSAL) {
+            throw std::invalid_argument("RidgeFill: S1/vtail does not support non-causal contexts");
+        }
+        if (params.ridgefill_s1_window > 0 && params.ridgefill_header_rows > 0) {
+            throw std::invalid_argument("RidgeFill: S1 base selection does not support --ridgefill-header-rows");
+        }
+        if (params.ridgefill_s1_window > 0 && params.ridgefill_qattn_share == 0) {
+            throw std::invalid_argument("RidgeFill: S1 base selection requires positive --ridgefill-qattn-share");
+        }
+        if (params.ridgefill_s1_window > 0 && params.ridgefill_qattn_blind) {
+            throw std::invalid_argument("RidgeFill: S1 does not support --ridgefill-qattn-blind (window overlaps the prefix)");
+        }
+    }
+    if (!params.ridgefill_path.empty()) {
+        if (params.split_mode == LLAMA_SPLIT_MODE_ROW) { throw std::invalid_argument("RidgeFill does not support --split-mode row; use --split-mode layer"); }
+        if (!params.lora_adapters.empty()) { throw std::invalid_argument("RidgeFill does not support LoRA (--lora)"); }
+        if (!params.control_vectors.empty()) { throw std::invalid_argument("RidgeFill does not support control vectors (--control-vector)"); }
+        if (params.embedding) { throw std::invalid_argument("RidgeFill does not support embeddings (--embeddings)"); }
+        if (params.n_cache_reuse != 0) { throw std::invalid_argument("RidgeFill does not support --cache-reuse; use --cache-reuse 0"); }
+    }
+}
+
+void common_ridgefill_require_api_v2(const common_params & params, const std::string & mode) {
+    const auto & selected_mode = mode.empty() ? params.ridgefill_mode : mode;
+    if (selected_mode == "off" || (params.ridgefill_s1_window == 0 && !params.ridgefill_vtail)) { return; }
+#if defined(LLAMA_RIDGEFILL_API_VERSION) && LLAMA_RIDGEFILL_API_VERSION >= 2
+    if (llama_ridgefill_api_version() >= 2) { return; }
+#endif
+    throw std::invalid_argument("RidgeFill: S1/vtail requires C API v2; unavailable in this build");
+}
+
+void common_ridgefill_validate_sweep(const common_params & params, int32_t n_prompt, int32_t n_prefix,
+        int32_t selector_end, int32_t n_ubatch) {
+    common_ridgefill_validate_options(params);
+    if (params.ridgefill_mode == "off" || (params.ridgefill_s1_window == 0 && !params.ridgefill_vtail)) { return; }
+    if (n_prefix <= 0 || n_prefix >= n_prompt) { throw std::invalid_argument("RidgeFill: S1/vtail requires a nonempty filled prefix and exact tail"); }
+    if (params.ridgefill_s1_window > 0 && (selector_end > n_prompt || selector_end <= n_prefix ||
+            params.ridgefill_s1_window > selector_end - n_prefix)) {
+        throw std::invalid_argument("RidgeFill: S1 window must be nonempty, within LOWER rows and not overlap the prefix");
+    }
+    if (params.ridgefill_vtail && std::min(n_ubatch, params.n_batch) < std::min(params.ridgefill_vtail_rows, n_prompt - n_prefix)) {
+        throw std::invalid_argument("RidgeFill: vtail first tail ubatch must hold min(--ridgefill-vtail-rows, exact tail) rows; increase --ubatch-size and --batch-size");
+    }
+}
+
+void common_ridgefill_resolve(common_params & params, const llama_ridgefill * rf) {
+    if (!common_ridgefill_mode_valid(params.ridgefill_mode)) {
+        throw std::invalid_argument("invalid --ridgefill-mode " + params.ridgefill_mode);
+    }
+    if (params.ridgefill_tail == 0) { params.ridgefill_tail = llama_ridgefill_tail_default(rf); }
+    if (params.ridgefill_alpha < 0) { params.ridgefill_alpha = llama_ridgefill_alpha_default(rf); }
+    if (params.ridgefill_share < 0) { params.ridgefill_share = llama_ridgefill_share_default(rf); }
+    if (params.ridgefill_digits < 0) { params.ridgefill_digits = llama_ridgefill_digits_default(rf); }
+    if (params.ridgefill_qattn_share < 0) { params.ridgefill_qattn_share = llama_ridgefill_qattn_default(rf); }
+    if (params.ridgefill_tail < llama_ridgefill_tail_min(rf)) {
+        throw std::invalid_argument("--ridgefill-tail is below this projector's tail_min");
+    }
+    common_ridgefill_check_quality_alpha(params, params.ridgefill_mode);
+    common_ridgefill_validate_options(params);
+    common_ridgefill_require_api_v2(params);
+}
+
+std::vector<llama_pos> common_ridgefill_rows(const common_params & params, const llama_ridgefill * rf,
+        const llama_token * tokens, int32_t n_prefix, const std::string & mode) {
+    const auto & selected_mode = mode.empty() ? params.ridgefill_mode : mode;
+    common_ridgefill_validate_options(params, selected_mode);
+    if (selected_mode == "off" || selected_mode == "speed" || n_prefix == 0) { return {}; }
+    common_ridgefill_check_quality_alpha(params, selected_mode);
+    if (!rf || !tokens || n_prefix < 0) { throw std::invalid_argument("RidgeFill: class/digit selection requires a projector, tokens and nonnegative prefix length"); }
+    if (!(params.ridgefill_share >= 0 && params.ridgefill_share <= 1)) {
+        throw std::invalid_argument("RidgeFill: --ridgefill-share must be resolved and in [0, 1]");
+    }
+    if (params.ridgefill_digits != 0 && params.ridgefill_digits != 1) {
+        throw std::invalid_argument("RidgeFill: --ridgefill-digits must be resolved to on or off");
+    }
+    std::vector<llama_pos> rows(n_prefix);
+    auto selection = llama_ridgefill_select_default_params(rf);
+    selection.share = params.ridgefill_share;
+    selection.digits = params.ridgefill_digits != 0;
+    selection.special_exact = params.ridgefill_special_exact;
+    selection.header_rows = std::min(params.ridgefill_header_rows, n_prefix);
+    const int32_t count = llama_ridgefill_select_rows_ext(rf, tokens, n_prefix, &selection, rows.data());
+    if (count < 0 || count > n_prefix) { throw std::runtime_error("RidgeFill: llama_ridgefill_select_rows_ext refused mode " + selected_mode); }
+    rows.resize(count);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] < 0 || rows[i] >= n_prefix || (i > 0 && rows[i] <= rows[i - 1])) {
+            throw std::runtime_error("RidgeFill: llama_ridgefill_select_rows_ext returned invalid prefix positions");
+        }
+    }
+    return rows;
+}
+
+static void common_ridgefill_lexical_validate(const common_ridgefill_lexical_params & params) {
+    if (params.window_tokens < 1 || params.window_tokens > 4096 || params.minimum_words < 2 || params.minimum_words > 4096 ||
+            params.span_rows < 1 || params.span_rows > 4096 || params.maximum_occurrences < 1 || params.maximum_occurrences > 4096) {
+        throw std::invalid_argument("RidgeFill lexical: window, span rows and maximum occurrences must be in [1, 4096]; minimum words in [2, 4096]");
+    }
+}
+
+static bool common_ridgefill_lexical_space(uint32_t c) {
+    return (c >= 0x09 && c <= 0x0d) || (c >= 0x1c && c <= 0x20) || c == 0x85 || c == 0xa0 || c == 0x1680 ||
+            (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
+}
+
+static bool common_ridgefill_lexical_word(uint32_t c) {
+    const auto flags = unicode_cpt_flags_from_cpt(c);
+    if (flags.is_letter || flags.is_number) { return true; }
+    // Unicode 16 Letter/Number additions to the tokenizer's older category table.
+    static const std::array<uint32_t, 2> added[] = {
+        {0x1c89, 0x1c8a}, {0xa7cb, 0xa7cd}, {0xa7da, 0xa7dc}, {0x105c0, 0x105f3},
+        {0x10d40, 0x10d65}, {0x10d6f, 0x10d85}, {0x10ec2, 0x10ec4}, {0x11380, 0x11389},
+        {0x1138b, 0x1138b}, {0x1138e, 0x1138e}, {0x11390, 0x113b5}, {0x113b7, 0x113b7},
+        {0x113d1, 0x113d1}, {0x113d3, 0x113d3}, {0x116d0, 0x116e3}, {0x11bc0, 0x11be0},
+        {0x11bf0, 0x11bf9}, {0x13460, 0x143fa}, {0x16100, 0x1611d}, {0x16130, 0x16139},
+        {0x16d40, 0x16d6c}, {0x16d70, 0x16d79}, {0x18cff, 0x18cff}, {0x1ccf0, 0x1ccf9},
+        {0x1e5d0, 0x1e5ed}, {0x1e5f0, 0x1e5fa},
+    };
+    const auto * range = std::lower_bound(std::begin(added), std::end(added), c,
+            [](const auto & r, uint32_t value) { return r[1] < value; });
+    return range != std::end(added) && (*range)[0] <= c;
+}
+
+common_ridgefill_lexical_result common_ridgefill_lexical_rows(const llama_vocab * vocab,
+        const llama_token * tokens, int32_t n_prompt, int32_t n_prefix, int32_t selector_end,
+        const common_ridgefill_lexical_params & params) {
+    common_ridgefill_lexical_validate(params);
+    if (selector_end == -1) { selector_end = n_prompt; }
+    if (!vocab || !tokens || n_prompt < 0 || n_prefix < 0 || n_prefix > n_prompt || selector_end < n_prefix || selector_end > n_prompt) {
+        throw std::invalid_argument("RidgeFill lexical: invalid prompt or selector bounds");
+    }
+    common_ridgefill_lexical_result result;
+    result.params = params;
+    result.row_cap = n_prefix / 20;
+    const auto header = common_tokenize(vocab, "<|im_start|>user\n", false, true);
+    const int32_t user = llama_ridgefill_last_marker(tokens, selector_end, header.data(), header.size());
+    int32_t content_begin = 0, content_end = selector_end;
+    if (user >= 0) {
+        content_begin = user + header.size();
+        for (const char * text : {"<|im_end|>", "<|im_start|>"}) {
+            const auto marker = common_tokenize(vocab, text, false, true);
+            if (marker.empty()) { continue; }
+            const auto * end = std::search(tokens + content_begin, tokens + content_end, marker.begin(), marker.end());
+            content_end = end - tokens;
+        }
+    }
+    result.window_end = std::max(n_prefix, content_end);
+    result.window_begin = std::max({n_prefix, content_begin, result.window_end - params.window_tokens});
+    if (result.window_begin >= result.window_end || n_prefix == 0) { return result; }
+
+    std::string text;
+    std::vector<size_t> offsets = {0};
+    std::vector<size_t> empty_barriers;
+    const int excluded = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_UNUSED;
+    for (int32_t i = 0; i < selector_end; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= llama_vocab_n_tokens(vocab)) {
+            throw std::invalid_argument("RidgeFill lexical: token outside the vocabulary");
+        }
+        const auto piece = common_token_to_piece(vocab, tokens[i]);
+        if (llama_vocab_get_attr(vocab, tokens[i]) & excluded) {
+            text.append(piece.size(), '\0');
+            if (piece.empty()) { empty_barriers.push_back(text.size()); }
+        } else {
+            text += piece;
+        }
+        offsets.push_back(text.size());
+    }
+    struct character { uint32_t value; size_t begin, end; };
+    std::vector<character> chars;
+    size_t empty = 0;
+    for (size_t pos = 0; pos < text.size();) {
+        while (empty < empty_barriers.size() && empty_barriers[empty] <= pos) {
+            chars.push_back({0, empty_barriers[empty], empty_barriers[empty]});
+            ++empty;
+        }
+        const size_t begin = pos;
+        uint32_t c;
+        try {
+            c = unicode_cpt_from_utf8(text, pos);
+            if (c >= 0xd800 && c <= 0xdfff) { throw std::invalid_argument("surrogate"); }
+            // An empty special piece also separates UTF-8 bytes inside a codepoint.
+            if (empty < empty_barriers.size() && empty_barriers[empty] < pos) { throw std::invalid_argument("barrier"); }
+        } catch (const std::invalid_argument &) {
+            pos = begin + 1;
+            c = 0xfffd;
+        }
+        chars.push_back({c, begin, pos});
+    }
+    auto token_span = [&](size_t begin, size_t end) {
+        return std::array<int32_t, 2> {int32_t(std::upper_bound(offsets.begin(), offsets.end(), begin) - offsets.begin() - 1),
+                int32_t(std::lower_bound(offsets.begin(), offsets.end(), end) - offsets.begin())};
+    };
+    struct word { std::string value; size_t begin, end; int32_t unit; };
+    std::vector<word> words;
+    std::vector<std::array<int32_t, 2>> units;
+    auto add_unit = [&](size_t begin, size_t end) {
+        while (begin < end && common_ridgefill_lexical_space(chars[begin].value)) { ++begin; }
+        while (end > begin && common_ridgefill_lexical_space(chars[end - 1].value)) { --end; }
+        if (begin == end) { return; }
+        const int32_t unit = units.size();
+        units.push_back(token_span(chars[begin].begin, chars[end - 1].end));
+        for (size_t i = begin; i < end;) {
+            if (!common_ridgefill_lexical_word(chars[i].value)) { ++i; continue; }
+            const size_t start = i;
+            std::string value;
+            while (i < end && common_ridgefill_lexical_word(chars[i].value)) {
+                uint32_t c = chars[i++].value;
+                if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; }
+                value += unicode_cpt_to_utf8(c);
+            }
+            if (i - start >= 4 && value.back() == 's' && value[value.size() - 2] != 's') { value.pop_back(); }
+            words.push_back({std::move(value), chars[start].begin, chars[i - 1].end, unit});
+        }
+    };
+    size_t unit_begin = 0;
+    for (size_t i = 0; i < chars.size(); ++i) {
+        const uint32_t c = chars[i].value;
+        const bool barrier = c == 0 || c == '\r' || c == '\n';
+        const bool sentence = ((c == '.' || c == '!' || c == '?') &&
+                (i + 1 == chars.size() || common_ridgefill_lexical_space(chars[i + 1].value))) ||
+                c == 0x3002 || c == 0xff01 || c == 0xff1f;
+        if (barrier || sentence) {
+            add_unit(unit_begin, i + (barrier ? 0 : 1));
+            unit_begin = i + 1;
+        }
+    }
+    add_unit(unit_begin, chars.size());
+    std::vector<const word *> prefix, question;
+    std::unordered_map<std::string, int32_t> frequency;
+    for (const auto & w : words) {
+        if (w.end <= offsets[n_prefix]) { prefix.push_back(&w); ++frequency[w.value]; }
+        if (w.begin >= offsets[result.window_begin] && w.end <= offsets[result.window_end]) { question.push_back(&w); }
+    }
+    const size_t minimum = params.minimum_words;
+    if (prefix.size() < minimum || question.size() < minimum) { return result; }
+    auto phrase = [&](const std::vector<const word *> & stream, size_t start) {
+        std::string key;
+        for (size_t i = start; i < start + minimum; ++i) { key += stream[i]->value; key += '\0'; }
+        return key;
+    };
+    std::unordered_map<std::string, std::vector<size_t>> index;
+    for (size_t j = 0; j + minimum <= question.size(); ++j) {
+        if (question[j]->unit == question[j + minimum - 1]->unit) { index[phrase(question, j)].push_back(j); }
+    }
+    struct candidate {
+        std::array<int32_t, 2> core;
+        int32_t unit;
+        std::vector<common_ridgefill_lexical_anchor> anchors;
+    };
+    std::map<std::array<int32_t, 2>, candidate> unique;
+    for (size_t i = 0; i + minimum <= prefix.size(); ++i) {
+        if (prefix[i]->unit != prefix[i + minimum - 1]->unit) { continue; }
+        const auto found = index.find(phrase(prefix, i));
+        if (found == index.end()) { continue; }
+        size_t longest = minimum;
+        for (size_t j : found->second) {
+            size_t count = minimum;
+            while (i + count < prefix.size() && j + count < question.size() &&
+                    prefix[i + count]->unit == prefix[i]->unit && question[j + count]->unit == question[j]->unit &&
+                    prefix[i + count]->value == question[j + count]->value) { ++count; }
+            longest = std::max(longest, count);
+        }
+        std::vector<common_ridgefill_lexical_anchor> anchors;
+        for (size_t k = i; k < i + longest; ++k) {
+            const auto & value = prefix[k]->value;
+            if (frequency.at(value) <= params.maximum_occurrences) { anchors.push_back({value, frequency.at(value)}); }
+        }
+        if (anchors.empty()) { continue; }
+        const auto core = token_span(prefix[i]->begin, prefix[i + longest - 1]->end);
+        unique[core] = {core, prefix[i]->unit, std::move(anchors)};
+    }
+    std::vector<candidate> candidates;
+    for (auto & entry : unique) { candidates.push_back(std::move(entry.second)); }
+    std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
+        const int32_t na = a.core[1] - a.core[0], nb = b.core[1] - b.core[0];
+        return na > nb || (na == nb && a.core[0] < b.core[0]);
+    });
+    std::vector<uint8_t> selected(n_prefix, 0);
+    int32_t count = 0;
+    for (const auto & candidate : candidates) {
+        const auto & core = candidate.core;
+        if (std::any_of(result.matches.begin(), result.matches.end(), [&](const auto & kept) {
+                return kept[0] <= core[0] && kept[1] >= core[1];
+            })) { continue; }
+        ++result.candidates;
+        auto span = units[candidate.unit];
+        span[1] = std::min(span[1], n_prefix);
+        if (span[1] - span[0] > params.span_rows) { ++result.clipped; span[1] = span[0] + params.span_rows; }
+        if (span[0] > core[0] || span[1] < core[1]) { ++result.oversize_skipped; continue; }
+        int32_t extra = 0;
+        for (int32_t i = span[0]; i < span[1]; ++i) { extra += !selected[i]; }
+        if (extra > result.row_cap - count) { result.capped = true; continue; }
+        result.matches.push_back(core);
+        result.spans.push_back(span);
+        result.anchors.push_back(candidate.anchors);
+        count += extra;
+        for (int32_t i = span[0]; i < span[1]; ++i) { selected[i] = 1; }
+    }
+    for (int32_t i = 0; i < n_prefix; ++i) {
+        if (selected[i]) { result.rows.push_back(i); }
+    }
+    return result;
+}
+
+common_json common_ridgefill_report::to_json() const {
+    const int32_t filled = n_prefix - n_exact_prefix;
+    common_json result {
+        {"n_prompt", n_prompt}, {"n_prefix", n_prefix}, {"n_filled", filled},
+        {"n_exact_prefix", n_exact_prefix}, {"n_cached_exact_prefix", n_cached_exact_prefix}, {"n_exact_tail", n_prompt - n_prefix},
+        {"n_exact_prefix_by_source", {{"class", exact_by_source[0]}, {"digit", exact_by_source[1]},
+            {"special", exact_by_source[2]}, {"header", exact_by_source[3]}, {"qattn", exact_by_source[4]}}},
+        {"tokens_skipped", n_prompt > 0 ? double(filled) / n_prompt : 0.0},
+        {"macs_exact", macs_exact}, {"macs_ridgefill", macs_ridgefill},
+        {"mac_share_skipped", macs_exact > 0 ? 1.0 - macs_ridgefill / macs_exact : 0.0},
+        {"scope", "prompt coverage including cached rows; analytic cold prefill"},
+        {"mac_model", "kva/compute.py: efficient bypass, actual exact-row positions, actual query window, one lm_head"},
+    };
+    if (projector_streamed) { result["projector_streamed"] = true; }
+    if (s1_begin >= 0) {
+        result["n_exact_prefix_by_source"]["s1"] = exact_by_source[5];
+        result["s1"] = common_json {{"window", std::vector<int32_t>{s1_begin, s1_end}}, {"macs_fill", macs_s1_fill},
+            {"macs_probe", macs_s1_probe}, {"probe_kv_pairs", s1_probe_kv_pairs}, {"fill_recomputed", true}};
+    }
+    if (vtail_rows > 0) { result["vtail"] = common_json {{"rows", vtail_rows}, {"macs_measure", macs_vtail}}; }
+    if (lexical_enabled) {
+        result["n_exact_prefix_by_source"]["lexical"] = exact_by_source[6];
+        result["lexical"] = common_json {{"enabled", true}, {"window", std::vector<int32_t>{lexical.window_begin, lexical.window_end}},
+            {"rule", "word" + std::to_string(lexical.params.minimum_words) + "-w" + std::to_string(lexical.params.window_tokens) +
+                "-a1-unit-left" + std::to_string(lexical.params.span_rows)}, {"unicode", "16.0.0"},
+            {"window_tokens", lexical.params.window_tokens}, {"minimum_words", lexical.params.minimum_words},
+            {"anchor_words", 1}, {"maximum_occurrences", lexical.params.maximum_occurrences}, {"span_rows", lexical.params.span_rows},
+            {"rows", lexical.rows}, {"matches", common_json::array()}, {"spans", common_json::array()}, {"anchors", common_json::array()}, {"n_rows", lexical.rows.size()}, {"n_matches", lexical.matches.size()},
+            {"candidates", lexical.candidates}, {"row_cap", lexical.row_cap}, {"capped", lexical.capped},
+            {"clipped", lexical.clipped}, {"oversize_skipped", lexical.oversize_skipped}};
+        for (size_t i = 0; i < lexical.matches.size(); ++i) {
+            const auto & match = lexical.matches[i];
+            const std::vector<int32_t> core = {match[0], match[1]};
+            result["lexical"]["matches"].push_back(core);
+            result["lexical"]["spans"].push_back(std::vector<int32_t>{lexical.spans[i][0], lexical.spans[i][1]});
+            common_json anchors = common_json::array();
+            for (const auto & anchor : lexical.anchors[i]) {
+                anchors.push_back(common_json {{"words", std::vector<std::string>{anchor.word}}, {"count", anchor.count}});
+            }
+            result["lexical"]["anchors"].push_back(common_json {{"match", core}, {"anchors", anchors}});
+        }
+    }
+    if (s1_begin >= 0 || vtail_rows > 0) {
+        result["mac_model"] = "kva cold prefill + S1 dense probe pairs and recomputed prefix projector/KV + vtail projector and two V projections";
+    }
+
+    return result;
+}
+
+common_ridgefill_report common_ridgefill_get_report(const llama_model * model, const llama_ridgefill * rf,
+        const common_params & params, const llama_token * tokens, int32_t n_prompt, int32_t n_prefix,
+        const std::vector<llama_pos> & selected_rows, const std::string & mode, int32_t window_begin, int32_t window_end,
+        int32_t filled_begin, int32_t filled_end, const common_ridgefill_sweep_report * sweep, const common_ridgefill_lexical_result * lexical) {
+    auto require = [](bool ok, const char * message) {
+        if (!ok) { throw std::runtime_error(std::string("RidgeFill reporting: ") + message); }
+    };
+    require(model && n_prompt >= 0 && n_prefix >= 0 && n_prefix <= n_prompt, "invalid prompt bounds");
+    require(common_ridgefill_mode_valid(mode), "invalid mode");
+    common_ridgefill_validate_options(params, mode);
+    require(mode != "off" || n_prefix == 0, "off mode cannot fill prefix rows");
+    require(selected_rows.size() <= size_t(n_prefix), "too many exact prefix rows");
+    for (size_t i = 0; i < selected_rows.size(); ++i) {
+        require(selected_rows[i] >= 0 && selected_rows[i] < n_prefix && (i == 0 || selected_rows[i] > selected_rows[i - 1]),
+                "invalid exact prefix rows");
+    }
+    if (filled_end < 0) { filled_end = n_prefix; }
+    require(filled_begin >= 0 && filled_begin <= filled_end && filled_end <= n_prefix, "invalid cached fill bounds");
+    std::vector<llama_pos> rows = selected_rows;
+    if (filled_begin > 0 || filled_end < n_prefix) {
+        rows.clear();
+        size_t next = 0;
+        for (int32_t i = 0; i < n_prefix; ++i) {
+            const bool selected = next < selected_rows.size() && selected_rows[next] == i;
+            if (i < filled_begin || i >= filled_end || selected) { rows.push_back(i); }
+            if (selected) { ++next; }
+        }
+    }
+    common_ridgefill_report report;
+    report.enabled = true;
+    report.projector_streamed = mode != "off" && llama_ridgefill_is_streamed(rf);
+    report.n_prompt = n_prompt;
+    report.n_prefix = n_prefix;
+    report.n_exact_prefix = rows.size();
+    report.lexical_enabled = params.ridgefill_lexical;
+    report.lexical.params = {params.ridgefill_lexical_window, params.ridgefill_lexical_min_words,
+            params.ridgefill_lexical_span_rows, params.ridgefill_lexical_max_occurrences};
+    if (params.ridgefill_lexical && n_prefix > 0) {
+        require(lexical != nullptr, "lexical net needs completed selection metadata");
+        report.lexical = *lexical;
+        require(std::includes(rows.begin(), rows.end(), lexical->rows.begin(), lexical->rows.end()), "lexical rows must be exact");
+    }
+
+    // no filled prefix (prompt below min_prompt) means no sweep ran, so there is no S1/vtail work to report
+    const bool s1 = mode != "off" && params.ridgefill_s1_window > 0 && n_prefix > 0;
+    const bool vtail = mode != "off" && params.ridgefill_vtail && n_prefix > 0;
+    if (s1 || vtail) {
+        require(rf && tokens && model->arch == LLM_ARCH_QWEN35, "S1/vtail requires qwen35 and a projector");
+        require(sweep != nullptr, "S1/vtail needs completed sweep metadata");
+        require(n_prefix > 0 && n_prefix < n_prompt, "S1/vtail needs a nonempty prefix and exact tail");
+        if (s1) {
+            require(sweep->s1_begin >= n_prefix && sweep->s1_end <= n_prompt &&
+                    int64_t(sweep->s1_end) - sweep->s1_begin == params.ridgefill_s1_window, "invalid completed S1 window");
+            report.s1_begin = sweep->s1_begin;
+            report.s1_end = sweep->s1_end;
+            const uint64_t width = params.ridgefill_s1_window;
+            require(sweep->s1_probe_kv_pairs >= width * uint64_t(n_prefix) + width * (width + 1) / 2,
+                    "S1 probe needs the dense query/key pair count from the completed driver");
+            report.s1_probe_kv_pairs = sweep->s1_probe_kv_pairs;
+        } else { require(sweep->s1_begin == -1 && sweep->s1_end == -1 && sweep->s1_probe_kv_pairs == 0, "unexpected S1 work"); }
+        if (vtail) {
+            require(sweep->vtail_rows == std::min(params.ridgefill_vtail_rows, n_prompt - n_prefix), "invalid completed vtail row count");
+            report.vtail_rows = sweep->vtail_rows;
+        } else { require(sweep->vtail_rows == 0, "unexpected vtail work"); }
+    } else { require(!sweep || (sweep->s1_begin == -1 && sweep->s1_end == -1 && sweep->s1_probe_kv_pairs == 0 && sweep->vtail_rows == 0), "unexpected sweep work"); }
+    double exact_keys = 0;
+    for (auto row : rows) { exact_keys += double(row) + 1; }
+    if (s1) {
+        for (int32_t i = 0; i < n_prefix; ++i) {
+            const bool selected = std::binary_search(rows.begin(), rows.end(), i);
+            const bool special = params.ridgefill_special_exact && llama_ridgefill_token_is_special(rf, tokens[i]);
+            require(!special || selected, "S1 special rows differ from the reported exact rows");
+            if (!selected) { continue; }
+            if (i < filled_begin || i >= filled_end) { ++report.n_cached_exact_prefix; }
+            else { ++report.exact_by_source[std::binary_search(report.lexical.rows.begin(), report.lexical.rows.end(), i) ? 6 : special ? 2 : 5]; }
+        }
+    } else if (n_prefix > 0 && (mode == "quality" || mode == "quality+qattn")) {
+        require(rf && tokens, "quality breakdown needs the projector and prompt tokens");
+        std::vector<llama_pos> classes(n_prefix);
+        const int32_t count = llama_ridgefill_select_rows(rf, tokens, n_prefix, params.ridgefill_share, false, classes.data());
+        require(count >= 0 && count <= n_prefix, "class selector refused the breakdown");
+        std::vector<uint8_t> source(n_prefix, 0);
+        for (auto row : report.lexical.rows) { source[row] = 7; }
+        for (int32_t i = 0; i < count; ++i) {
+            require(classes[i] >= 0 && classes[i] < n_prefix, "class selector returned an invalid position");
+            if (!source[classes[i]]) { source[classes[i]] = 1; }
+        }
+        const auto * vocab = llama_model_get_vocab(model);
+        const int excluded = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_UNUSED;
+        for (int32_t i = 0; i < n_prefix; ++i) {
+            if (!source[i] && params.ridgefill_digits && !(llama_vocab_get_attr(vocab, tokens[i]) & excluded) &&
+                    std::strpbrk(llama_vocab_get_text(vocab, tokens[i]), "0123456789")) { source[i] = 2; }
+        }
+        if (params.ridgefill_special_exact) {
+            for (int32_t i = 0; i < n_prefix; ++i) {
+                if (!source[i] && llama_ridgefill_token_is_special(rf, tokens[i])) { source[i] = 3; }
+            }
+        }
+        int32_t header_end = 0;
+        for (int32_t i = 0; i < n_prefix; ++i) {
+            if (!source[i] && i < header_end) { source[i] = 4; }
+            if (llama_ridgefill_token_is_special(rf, tokens[i])) {
+                header_end = i + 1 + std::min(params.ridgefill_header_rows, n_prefix - i - 1);
+            }
+        }
+        size_t next = 0;
+        for (int32_t i = 0; i < n_prefix; ++i) {
+            const bool selected = next < rows.size() && rows[next] == i;
+            require(!source[i] || selected, "base selector rows differ from the reported exact rows");
+            if (selected) {
+                if (source[i]) {
+                    ++report.exact_by_source[source[i] - 1];
+                } else if (mode == "quality+qattn" && window_begin >= 0 && std::binary_search(selected_rows.begin(), selected_rows.end(), i)) {
+                    ++report.exact_by_source[4];
+                } else {
+                    require(i < filled_begin || i >= filled_end, "unattributed exact prefix row");
+                    ++report.n_cached_exact_prefix;
+                }
+                ++next;
+            }
+        }
+    } else {
+        require(selected_rows.empty(), "speed/off cannot select exact prefix rows");
+        report.n_cached_exact_prefix = rows.size();
+    }
+    if (n_prompt == 0) { return report; }
+    require(model->arch == LLM_ARCH_LLAMA || model->arch == LLM_ARCH_QWEN3 || model->arch == LLM_ARCH_QWEN35,
+            "analytic MACs support llama, qwen3 and qwen35 only");
+    const auto & hp = model->hparams;
+    const uint32_t layers = hp.n_layer();
+    const uint32_t split = rf ? llama_ridgefill_split(rf) : layers;
+    require(split <= layers, "invalid split for analytic MACs");
+    const double hidden = hp.n_embd;
+    const double n = n_prompt, p = n_prefix, r = rows.size(), filled = p - r;
+    const double head = hidden * llama_vocab_n_tokens(llama_model_get_vocab(model));
+    report.macs_exact = report.macs_ridgefill = head;
+    require((window_begin == -1 && window_end == -1) ||
+            (window_begin >= 0 && window_end > window_begin && window_end <= n_prompt), "invalid analytic query window");
+    // the question-attention layers, as the sweep driver: the last 4 attention layers below the split
+    std::vector<uint32_t> qattn_layers;
+    for (uint32_t il = 0; il < split; ++il) {
+        if (!hp.is_recr(il)) {
+            qattn_layers.push_back(il);
+        }
+    }
+    if (qattn_layers.size() > 4) {
+        qattn_layers.erase(qattn_layers.begin(), qattn_layers.end() - 4);
+    }
+    for (uint32_t il = 0; il < layers; ++il) {
+        const double mlp = 3 * hidden * hp.n_ff(il);
+        double linear, fill, context = 0, tail_context = 0, row_context = 0;
+        if (hp.is_recr(il)) {
+            require(hp.ssm_dt_rank > 0 && hp.ssm_d_inner % hp.ssm_dt_rank == 0, "invalid GDN value heads");
+            const double nk = hp.ssm_n_group, nv = hp.ssm_dt_rank, dk = hp.ssm_d_state;
+            const double dv = hp.ssm_d_inner / hp.ssm_dt_rank;
+            const double conv = 2 * nk * dk + nv * dv;
+            const double inproj = hidden * conv + 2 * hidden * nv + conv * hp.ssm_d_conv;
+            linear = inproj + 2 * hidden * nv * dv + 4 * nv * dk * dv;
+            fill = inproj + 3 * nv * dk * dv;
+        } else {
+            require(hp.n_embd_head_k(il) == hp.n_embd_head_v(il), "analytic attention requires equal key/value head widths");
+            const double hq = hp.n_head(il), hkv = hp.n_head_kv(il), dim = hp.n_embd_head_k(il);
+            const double query = hidden * hq * dim * (model->arch == LLM_ARCH_QWEN35 ? 2 : 1);
+            fill = 2 * hidden * hkv * dim;
+            linear = query + fill + hidden * hq * dim;
+            context = hq * dim * n * (n + 1);
+            tail_context = hq * dim * (n - p) * (p + n + 1);
+            row_context = 2 * hq * dim * exact_keys;
+            if (window_begin >= 0 && std::find(qattn_layers.begin(), qattn_layers.end(), il) != qattn_layers.end()) {
+                const double window = window_end - window_begin;
+                report.macs_ridgefill += window * query + hq * dim * window * (double(window_begin) + window_end + 1) / 2;
+            }
+        }
+        if (il >= split) {
+            if (s1) {
+                const double window = report.s1_end - report.s1_begin;
+                report.macs_s1_probe += window * (linear + mlp);
+                if (!hp.is_recr(il)) {
+                    report.macs_s1_fill += p * (hidden * hidden + fill);
+                    report.macs_s1_probe += 2.0 * hp.n_head(il) * hp.n_embd_head_k(il) * report.s1_probe_kv_pairs;
+                }
+            }
+            if (vtail && !hp.is_recr(il)) {
+                report.macs_vtail += report.vtail_rows * (hidden * hidden + fill);
+            }
+        }
+        const double exact = n * (linear + mlp) + context;
+        report.macs_exact += exact;
+        report.macs_ridgefill += il < split ? exact :
+            (n - p) * (linear + mlp) + tail_context + filled * (fill + hidden * hidden) + r * (linear + mlp) + row_context;
+    }
+    report.macs_ridgefill += report.macs_s1_fill + report.macs_s1_probe + report.macs_vtail;
+    require(std::isfinite(report.macs_exact) && std::isfinite(report.macs_ridgefill) && report.macs_exact > 0,
+            "nonfinite analytic MAC count");
+    return report;
 }
 
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora) {

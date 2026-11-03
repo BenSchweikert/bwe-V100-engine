@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
+#include "llama-ridgefill.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -152,6 +153,21 @@ struct llama_context {
                 int32_t   n_embd,
                 int32_t   il_start,
                 int32_t   il_end);
+
+    int32_t set_ridgefill(const llama_ridgefill * rf);
+    void ridgefill_seq_set(llama_seq_id seq_id, llama_pos p_end);
+    int32_t ridgefill_set_alpha(float alpha);
+    int32_t ridgefill_seq_set_rows(llama_seq_id seq_id, const llama_pos * rows, int32_t n);
+    int32_t ridgefill_seq_set_part(llama_seq_id seq_id, const llama_ridgefill_part_params * params);
+    void ridgefill_seq_stream_layer(llama_seq_id seq, int32_t layer, ggml_tensor * carry, int32_t end);
+    void ridgefill_seq_replace_hidden(llama_seq_id seq, ggml_tensor * host);
+    void ridgefill_seq_compact_hidden(llama_seq_id seq, ggml_tensor * compact, ggml_tensor * tail, int32_t keep_end,
+            const std::vector<int32_t> * indices);
+    void ridgefill_seq_stage_tail(llama_seq_id seq, int32_t begin, int32_t count);
+    llama_ridgefill_stream * get_ridgefill_stream() const { return ridgefill_stream.get(); }
+    int32_t ridgefill_seq_get_s1_mass(llama_seq_id seq_id, double * out, int32_t n) const;
+    int32_t ridgefill_seq_set_vtail(llama_seq_id seq_id, bool enabled, int32_t rows);
+    int32_t ridgefill_seq_get_vtail_scales(llama_seq_id seq_id, float * out, int32_t n) const;
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -343,6 +359,20 @@ private:
 
     llm_graph_cb graph_get_cb() const;
 
+    bool ridgefill_is_fill(llama_seq_id seq_id, llama_pos pos) const;
+
+    // mark the tokens of the current batch that are filled, returns false if one of them is an output
+    bool ridgefill_mark();
+
+    // the sweep parts of the input batch: false (refused, logged) for a mix the context cannot split; replay = the
+    // batch holds LATE rows of one sequence (positions already in the memory)
+    bool ridgefill_check_parts(const llama_batch & batch_inp, bool & replay) const;
+
+    // the ubatch holds the last filled row of a sequence and the correction adds something
+    bool ridgefill_correct(const llama_ubatch & ubatch) const;
+
+    llm_graph_params_ridgefill ridgefill_graph_params(const llama_ubatch & ubatch, uint32_t n_outputs) const;
+
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
@@ -364,6 +394,42 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+
+    const llama_ridgefill * ridgefill = nullptr;
+    std::unique_ptr<llama_ridgefill_stream> ridgefill_stream;
+
+    std::array<llama_pos, LLAMA_MAX_SEQ> ridgefill_p_end = {}; // tokens at pos < p_end are filled
+
+    std::array<std::vector<llama_pos>, LLAMA_MAX_SEQ> ridgefill_rows; // exact rows R (sorted, < p_end); empty: speed
+
+    float ridgefill_alpha = 0.0f; // recurrent-state correction scale, default from the projector
+
+    std::array<llama_ridgefill_part_state, LLAMA_MAX_SEQ> ridgefill_part; // the two-sweep prefill state per sequence
+
+    // S1: the window's attention mass per prefix position (complete when the probe has run every window row)
+    std::array<std::vector<double>, LLAMA_MAX_SEQ> ridgefill_s1_mass;
+    std::array<bool, LLAMA_MAX_SEQ>                ridgefill_s1_mass_ok = {};
+
+    // vtail per sequence: on / rows c; the scales applied on the first tail ubatch ([n_late_attn][n_head_kv])
+    struct ridgefill_vtail_state {
+        bool               on   = false;
+        int32_t            rows = 512;
+        std::vector<float> scales;
+    };
+    std::array<ridgefill_vtail_state, LLAMA_MAX_SEQ> ridgefill_vtail;
+    uint64_t ridgefill_part_gen = 0;
+
+    // sched_reserve: the RidgeFill graph being reserved (graph_params uses it instead of the context's state), its
+    // stand-in sweep state and one-row h_buf (graph shapes depend on counts only), and the variants reserved
+    const llm_graph_params_ridgefill * ridgefill_reserve_params = nullptr;
+    llama_ridgefill_part_state         ridgefill_reserve_state;
+    ggml_context_ptr                   ridgefill_reserve_ctx;
+    ggml_backend_buffer_ptr            ridgefill_reserve_buf;
+    void ridgefill_reserve_graphs(uint32_t n_tokens, uint32_t n_outputs, const llama_memory_context_i * mctx);
+
+    // LLAMA_RIDGEFILL_GRAPH_CHECK: the last reserved graph's llama_ridgefill_graph_peaks, taken before the scheduler
+    // splits it (the split points nodes at its own copies of the inputs)
+    size_t ridgefill_check_peaks[3] = { 0, 0, 0 }; // in order, any order, input copies
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 

@@ -55,6 +55,13 @@ public:
             uint32_t n_ubatch,
             bool embd_all) override;
 
+    // RidgeFill replay: a late-layers-only pass of one sequence over positions already in both caches; the KV cells
+    // and the recurrent cell keep their metadata (see llama_kv_cache::find_slot_replay, llama_memory_recurrent)
+    llama_memory_context_ptr init_replay(
+            llama_batch_allocr & balloc,
+            uint32_t n_ubatch,
+            const llama_pos * zero_pos = nullptr); // [LLAMA_MAX_SEQ] or null; -1: zero at the cache's first position
+
     llama_memory_context_ptr init_full() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
@@ -107,6 +114,9 @@ public:
     // init full
     explicit llama_memory_hybrid_context(llama_memory_hybrid * mem);
 
+    // RidgeFill graph reservation with one KV stream
+    llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_stream);
+
     // init update
     explicit llama_memory_hybrid_context(
         llama_memory_hybrid * mem,
@@ -119,6 +129,13 @@ public:
                   slot_info_vec_t   sinfos_attn,
         std::vector<llama_ubatch>   ubatches,
                   slot_info_vec_t   sinfos_idx = {});
+
+    // RidgeFill replay
+    llama_memory_hybrid_context(
+              llama_memory_hybrid * mem,
+                  slot_info_vec_t   sinfos_attn,
+        std::vector<llama_ubatch>   ubatches,
+                std::vector<bool>   zero);
 
     ~llama_memory_hybrid_context() = default;
 

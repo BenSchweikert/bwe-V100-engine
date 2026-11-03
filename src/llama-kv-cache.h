@@ -157,6 +157,7 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_stream(llama_seq_id seq_id) const;
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
@@ -291,6 +292,13 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // RidgeFill replay (a late-layers-only pass over positions already in the cache): the cells that hold the
+    // positions of ubatch, one sequence; empty if a position is missing. The cells are not modified.
+    slot_info find_slot_replay(const llama_ubatch & ubatch) const;
+
+    // RidgeFill: the position of seq_id in each of the first n_kv cells of the slot's stream, -1 where seq_id is absent
+    void get_cell_pos(const slot_info & sinfo, llama_seq_id seq_id, uint32_t n_kv, std::vector<llama_pos> & out) const;
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -350,6 +358,7 @@ public:
 private:
     const llama_model & model;
     const llama_hparams & hparams;
+    const bool ridgefill_profile;
 
     struct kv_layer {
         // layer index in the model
@@ -498,6 +507,11 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv);
 
+    // RidgeFill reserves one-sequence graphs without changing cache cells
+    llama_kv_cache_context(
+            llama_kv_cache * kv,
+            bool single_stream);
+
     // used to create an update context
     llama_kv_cache_context(
             llama_kv_cache * kv,
@@ -510,6 +524,13 @@ public:
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
             std::vector<llama_ubatch> ubatches);
+
+    // RidgeFill replay: apply() refreshes n_kv only and leaves the cells as they are
+    llama_kv_cache_context(
+            llama_kv_cache * kv,
+            slot_info_vec_t sinfos,
+            std::vector<llama_ubatch> ubatches,
+            bool replay);
 
     virtual ~llama_kv_cache_context();
 
@@ -548,6 +569,11 @@ public:
 
     // cell that token i of view s of the current ubatch is written to (qwen4exp MTP selection reuse)
     uint32_t get_cell(uint32_t s, uint32_t i) const;
+
+    // RidgeFill: the position of seq_id in each of the current ubatch's n_kv cells (-1: not seq_id)
+    void get_cell_pos(llama_seq_id seq_id, std::vector<llama_pos> & out) const;
+
+    bool ridgefill_dense_causal(const llama_ubatch & ubatch) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -606,6 +632,8 @@ private:
     //
 
     bool do_shift = false;
+
+    bool replay = false; // RidgeFill: the ubatches re-write positions already in the cache
 
     stream_copy_info sc_info;
 

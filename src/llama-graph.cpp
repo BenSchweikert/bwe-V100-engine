@@ -381,6 +381,10 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 // [TAG_RS_REPLAY] the ring rows of each sequence's last ring_m tokens (the hybrid inputs fill s_copy themselves and call this)
 void llm_graph_input_rs::set_input_ring(const llama_ubatch * ubatch) {
     if (ring_idx) {
+        if (ring_idx->buffer == nullptr) {
+            // no GDN layer in this graph (a RidgeFill part or a job group that ends at the split) writes the ring
+            return;
+        }
         GGML_ASSERT(ggml_backend_buffer_is_host(ring_idx->buffer));
         GGML_ASSERT(ring_idx->ne[0] == (int64_t) ring_m * ubatch->n_seqs);
         int32_t * data = (int32_t *) ring_idx->data;
@@ -1186,20 +1190,25 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    // the idxs are left unallocated when the graph has no attention layer (a RidgeFill LOWER pass below the split)
+    if (inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. the MTP draft's catch-up, [TAG_MTP_CATCHUP_NOREAD])
+    // (e.g. the MTP draft's catch-up [TAG_MTP_CATCHUP_NOREAD], or a RidgeFill-filled ubatch)
     if (inp_attn->self_kq_mask->buffer) {
         mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
     }
 
-    if (inp_attn->self_k_rot) {
+    if (inp_attn->self_k_rot && inp_attn->self_k_rot->buffer) {
         mctx->get_attn()->set_input_k_rot(inp_attn->self_k_rot);
     }
 
-    if (inp_attn->self_v_rot) {
+    if (inp_attn->self_v_rot && inp_attn->self_v_rot->buffer) {
         mctx->get_attn()->set_input_v_rot(inp_attn->self_v_rot);
     }
 
@@ -1211,7 +1220,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // unallocated when the graph runs no recurrent layer (a RidgeFill S1_FILL pass)
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1450,6 +1460,8 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_rf_mass     = nullptr;
+    t_rf_vtail    = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1502,7 +1514,11 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     // [TAG_TU_FEAT] a prompt job's group copies its layers' inputs to the job's buffers instead (tu_feat)
     // [TAG_RS_REPLAY] a replay graph has no layer inputs
-    if (params.tu_mode == LLM_GRAPH_TU_NONE && params.gtype != LLM_GRAPH_TYPE_RS_REPLAY) {
+    // a RidgeFill fill graph returns at the split and a sweep part (LOWER, LATE, S1) starts at or after the split, so
+    // they do not build the layer inputs of every layer (the draft reads the layer inputs of the stock graphs only)
+    const bool rf_no_layer_inp = params.ridgefill.rf != nullptr &&
+            (params.ridgefill.fill != 0 || params.ridgefill.part != LLM_RIDGEFILL_PART_FULL);
+    if (params.tu_mode == LLM_GRAPH_TU_NONE && params.gtype != LLM_GRAPH_TYPE_RS_REPLAY && !rf_no_layer_inp) {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
             if (embeddings_layer_inp[il]) {
@@ -1619,6 +1635,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
+    ridgefill        (params.ridgefill.rf),
+    ridgefill_params (params.ridgefill),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),

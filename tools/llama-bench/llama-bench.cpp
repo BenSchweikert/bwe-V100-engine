@@ -22,10 +22,12 @@
 #include "arg.h"
 #include "build-info.h"
 #include "common.h"
+#include "json.h"
 #include "download.h"
 #include "fit.h"
 #include "ggml.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: RidgeFill
 #include "log.h"
 
 #ifdef _WIN32
@@ -332,6 +334,9 @@ static std::vector<int> parse_int_range(const std::string & s, bool allow_negati
     return result;
 }
 
+// RidgeFill (experimental): the pp tests without depth fill all but the last g_ridgefill.ridgefill_tail prompt tokens
+static common_params g_ridgefill;
+
 struct cmd_params {
     std::vector<std::string>         model;
     std::vector<std::string>         hf_repo;
@@ -438,6 +443,20 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  --ridgefill <file>                          RidgeFill projector: fill the prompt of pp tests (experimental)\n");
+    printf("  --ridgefill-tail <n>                        RidgeFill: exact tail (default: projector)\n");
+    printf("  --ridgefill-mode <mode>                     off, speed or quality (default: speed)\n");
+    printf("  --ridgefill-s1-window <W>                  late probe rows (0: off; two-sweep tools only)\n");
+    printf("  --ridgefill-s1-factor <F>                  S1 budget factor (default: 1.0)\n");
+    printf("  --ridgefill-vtail <on|off>                  bulk V rescale (default: off; two-sweep tools only)\n");
+    printf("  --ridgefill-vtail-rows <C>                  first tail rows for V rescale (default: 512)\n");
+    printf("  --ridgefill-share <n>                       class row share in [0, 1] (default: projector)\n");
+    printf("  --ridgefill-digits <on|off>                  keep digit rows exact (default: projector)\n");
+    printf("  --ridgefill-special-exact <on|off>          keep special rows exact in quality (default: off)\n");
+    printf("  --ridgefill-header-rows <K>                 exact rows after each special token (default: 0)\n");
+    printf("  --ridgefill-qattn-turn-cap <N>                maximum turn window rows (default: 256; requires quality+qattn)\n");
+    printf("  --ridgefill-qattn-window-mode <last|turn>    turn requires the server sweep\n");
+    printf("  --ridgefill-alpha <n>                       correction scale in [0, 1] (default: projector)\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 4096)\n");
     if (llama_supports_rpc()) {
@@ -519,7 +538,7 @@ static ggml_type ggml_type_from_name(const std::string & s) {
     return GGML_TYPE_COUNT;
 }
 
-static cmd_params parse_cmd_params(int argc, char ** argv) {
+static cmd_params parse_cmd_params(int argc, char ** argv, bool validate_only = false) {
     cmd_params        params;
     std::string       arg;
     bool              invalid_param = false;
@@ -548,6 +567,11 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         }
 
         try {
+            if (validate_only && (arg == "-dev" || arg == "--device" || arg == "-ot" || arg == "--override-tensor" || arg == "-rpc" || arg == "--rpc")) {
+                if (++i >= argc) { invalid_param = true; break; }
+                continue;
+            }
+            if (validate_only && arg == "--list-devices") { continue; }
             if (arg == "-h" || arg == "--help") {
                 print_usage(argc, argv);
                 exit(0);
@@ -1046,6 +1070,29 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "--lora" || arg == "--control-vector" || arg == "--cache-reuse") {
+                if (++i >= argc) { invalid_param = true; break; }
+                if (arg == "--lora") { g_ridgefill.lora_adapters.push_back({argv[i], 1.0f, "", "", nullptr}); }
+                if (arg == "--control-vector") { g_ridgefill.control_vectors.push_back({1.0f, argv[i]}); }
+                if (arg == "--cache-reuse") { g_ridgefill.n_cache_reuse = std::stoi(argv[i]); }
+            } else if (arg == "--ridgefill") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                g_ridgefill.ridgefill_path = argv[i];
+            } else if (arg == "--ridgefill-s1-window" || arg == "--ridgefill-s1-factor" || arg == "--ridgefill-vtail" || arg == "--ridgefill-vtail-rows" ||
+                       arg == "--ridgefill-tail" || arg == "--ridgefill-mode" || arg == "--ridgefill-share" ||
+                       arg == "--ridgefill-lexical" || arg == "--ridgefill-special-exact" || arg == "--ridgefill-header-rows" || arg == "--ridgefill-qattn-window-mode" ||
+                       arg == "--qattn-window-mode" || arg == "--qattn-turn-cap" || arg == "--ridgefill-qattn-turn-cap" ||
+                       arg == "--ridgefill-digits" || arg == "--ridgefill-alpha" || arg == "--ridgefill-qattn-share" || arg == "--ridgefill-qattn-window") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                common_ridgefill_set_option(g_ridgefill, arg, argv[i]);
+            } else if (arg == "--ridgefill-qattn-blind") {
+                g_ridgefill.ridgefill_qattn_blind = true;
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1080,6 +1127,31 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         print_usage(argc, argv);
         exit(1);
     }
+
+    try {
+        if (!g_ridgefill.ridgefill_path.empty()) {
+            common_params validation = g_ridgefill;
+            if (std::find(params.split_mode.begin(), params.split_mode.end(), LLAMA_SPLIT_MODE_ROW) != params.split_mode.end()) { validation.split_mode = LLAMA_SPLIT_MODE_ROW; }
+            validation.embedding = std::find(params.embeddings.begin(), params.embeddings.end(), true) != params.embeddings.end();
+            common_ridgefill_validate_options(validation);
+        }
+    } catch (const std::exception & error) {
+        fprintf(stderr, "%s\n", error.what());
+        exit(1);
+    }
+    if (!g_ridgefill.lora_adapters.empty() || !g_ridgefill.control_vectors.empty() || g_ridgefill.n_cache_reuse != 0) {
+        fprintf(stderr, "llama-bench does not support --lora, --control-vector or --cache-reuse\n");
+        exit(1);
+    }
+    if (g_ridgefill.ridgefill_mode != "off" && (g_ridgefill.ridgefill_s1_window > 0 || g_ridgefill.ridgefill_vtail)) {
+        fprintf(stderr, "llama-bench: S1/vtail requires the server/scorer two-sweep flow; unavailable in llama-bench\n");
+        exit(1);
+    }
+    if (g_ridgefill.ridgefill_mode == "quality+qattn") {
+        fprintf(stderr, "--ridgefill-mode quality+qattn requires the server's question-attention sweep\n");
+        exit(1);
+    }
+    if (validate_only) { return params; }
 
     if (!params.hf_repo.empty()) {
         for (size_t i = 0; i < params.hf_repo.size(); i++) {
@@ -2062,6 +2134,9 @@ struct markdown_printer : public printer {
                 if (t.n_depth > 0) {
                     int len = strlen(buf);
                     snprintf(buf + len, sizeof(buf) - len, " @ d%d", t.n_depth);
+                } else if (!g_ridgefill.ridgefill_path.empty() && g_ridgefill.ridgefill_mode != "off" && t.n_prompt > g_ridgefill.ridgefill_tail) {
+                    int len = strlen(buf);
+                    snprintf(buf + len, sizeof(buf) - len, " rf-%s-t%d", g_ridgefill.ridgefill_mode.c_str(), g_ridgefill.ridgefill_tail);
                 }
                 value = buf;
             } else if (field == "t/s") {
@@ -2134,7 +2209,13 @@ struct ctx_state {
     std::vector<uint8_t> buf; // the llama_context state buffer
 };
 
-static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
+struct ridgefill_prompt_rows {
+    std::vector<llama_token> tokens;
+    std::vector<llama_pos> rows;
+};
+
+static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads, int p_fill = 0,
+        const llama_ridgefill * rf = nullptr, ridgefill_prompt_rows * report_rows = nullptr) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
@@ -2142,14 +2223,38 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
 
     std::vector<llama_token> tokens(n_batch);
+    std::vector<llama_token> quality_tokens;
+    std::vector<llama_pos> rows;
+    if (rf && p_fill > 0) {
+        llama_ridgefill_seq_set(ctx, 0, p_fill);
+        if (g_ridgefill.ridgefill_mode == "quality") {
+            quality_tokens.resize(n_prompt);
+            for (int i = 0; i < n_prompt; ++i) {
+                quality_tokens[i] = i == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+            }
+            try {
+                rows = common_ridgefill_rows(g_ridgefill, rf, quality_tokens.data(), p_fill);
+            } catch (const std::exception & error) {
+                fprintf(stderr, "%s\n", error.what());
+                return false;
+            }
+            if (llama_ridgefill_seq_set_rows(ctx, 0, rows.data(), rows.size()) < 0) {
+                fprintf(stderr, "RidgeFill: --ridgefill-mode quality exact rows were refused\n");
+                return false;
+            }
+            fprintf(stderr, "RidgeFill: mode quality selected %zu exact rows of %d prefix tokens\n", rows.size(), p_fill);
+        }
+    }
 
     int n_processed = 0;
 
     while (n_processed < n_prompt) {
         int n_tokens = std::min(n_prompt - n_processed, n_batch);
-        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
-        for (int i = 1; i < n_tokens; i++) {
-            tokens[i] = std::rand() % n_vocab;
+        if (!quality_tokens.empty()) {
+            std::copy_n(quality_tokens.data() + n_processed, n_tokens, tokens.data());
+        } else {
+            tokens[0] = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+            for (int i = 1; i < n_tokens; i++) { tokens[i] = std::rand() % n_vocab; }
         }
         int res = llama_decode(ctx, llama_batch_get_one(tokens.data(), n_tokens));
         if (res != 0) {
@@ -2160,6 +2265,10 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
     }
 
     llama_synchronize(ctx);
+    if (report_rows) {
+        report_rows->tokens = std::move(quality_tokens);
+        report_rows->rows = std::move(rows);
+    }
     return true;
 }
 
@@ -2228,6 +2337,8 @@ int llama_bench(int argc, char ** argv) {
     fprintf(stderr, "warning: sanitizer enabled, performance may be affected\n");
 #endif
 
+    parse_cmd_params(argc, argv, true);
+
     // initialize backends
     ggml_backend_load_all();
 
@@ -2272,6 +2383,7 @@ int llama_bench(int argc, char ** argv) {
 
     llama_model *               lmodel    = nullptr;
     const cmd_params_instance * prev_inst = nullptr;
+    llama_ridgefill *           rf        = nullptr;
 
     // store the llama_context state at the previous depth that we performed a test
     // ref: https://github.com/ggml-org/llama.cpp/pull/16944#issuecomment-3478151721
@@ -2333,8 +2445,31 @@ int llama_bench(int argc, char ** argv) {
                 return 1;
             }
             prev_inst = &inst;
+
+            if (!g_ridgefill.ridgefill_path.empty()) {
+                if (mparams.split_mode == LLAMA_SPLIT_MODE_ROW) {
+                    fprintf(stderr, "RidgeFill does not support --split-mode row; use --split-mode layer\n");
+                    return 1;
+                }
+                llama_ridgefill_free(rf);
+                rf = llama_ridgefill_init(lmodel, g_ridgefill.ridgefill_path.c_str());
+                if (rf == NULL) {
+                    fprintf(stderr, "%s: error: failed to load RidgeFill projector '%s'\n", __func__, g_ridgefill.ridgefill_path.c_str());
+                    return 1;
+                }
+                try {
+                    common_ridgefill_resolve(g_ridgefill, rf);
+                } catch (const std::exception & error) {
+                    fprintf(stderr, "RidgeFill: %s\n", error.what());
+                    return 1;
+                }
+            }
         }
 
+        if (rf && cparams.embeddings) {
+            fprintf(stderr, "RidgeFill does not support embeddings (--embeddings)\n");
+            return 1;
+        }
         llama_context * ctx = llama_init_from_model(lmodel, cparams);
         if (ctx == NULL) {
             fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
@@ -2345,6 +2480,19 @@ int llama_bench(int argc, char ** argv) {
         test t(inst, lmodel, ctx);
 
         llama_memory_clear(llama_get_memory(ctx), false);
+
+        const int p_fill = rf && g_ridgefill.ridgefill_mode != "off" && t.n_depth == 0 && t.n_prompt > g_ridgefill.ridgefill_tail ? t.n_prompt - g_ridgefill.ridgefill_tail : 0;
+        if (rf) {
+            if (llama_set_ridgefill(ctx, rf) < 0) {
+                fprintf(stderr, "RidgeFill: the compute buffers of the RidgeFill graphs do not fit on this device\n");
+                return 1;
+            }
+            if (g_ridgefill.ridgefill_mode != "off" && llama_ridgefill_set_alpha(ctx, g_ridgefill.ridgefill_alpha) < 0) {
+                fprintf(stderr, "RidgeFill: --ridgefill-alpha was refused\n");
+                return 1;
+            }
+            llama_ridgefill_seq_set(ctx, 0, p_fill);
+        }
 
         // cool off before the test
         if (params.delay) {
@@ -2379,7 +2527,13 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup prompt run\n", params_idx, params_count);
                 }
                 //test_prompt(ctx, std::min(t.n_batch, std::min(t.n_prompt, 32)), 0, t.n_batch, t.n_threads);
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                ridgefill_prompt_rows report_rows;
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads, p_fill, rf, &report_rows);
+                if (rf && res) {
+                    const auto report = common_ridgefill_get_report(lmodel, rf, g_ridgefill, report_rows.tokens.data(),
+                            t.n_prompt, p_fill, report_rows.rows, g_ridgefill.ridgefill_mode);
+                    fprintf(stderr, "RidgeFill: warmup report %s\n", report.to_json().dump().c_str());
+                }
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt warmup\n", __func__);
                     llama_free(ctx);
@@ -2441,6 +2595,7 @@ int llama_bench(int argc, char ** argv) {
                 }
             }
 
+            ridgefill_prompt_rows report_rows;
             uint64_t t_start = get_time_ns();
 
             if (t.n_prompt > 0) {
@@ -2448,7 +2603,7 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: prompt run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads, p_fill, rf, &report_rows);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt\n", __func__);
                     llama_free(ctx);
@@ -2472,6 +2627,16 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+            if (rf) {
+                const auto report = common_ridgefill_get_report(lmodel, rf, g_ridgefill, report_rows.tokens.data(),
+                        t.n_prompt, p_fill, report_rows.rows, g_ridgefill.ridgefill_mode);
+                fprintf(stderr, "RidgeFill: report %s\n", report.to_json().dump().c_str());
+            }
+        }
+
+        if (rf && p_fill > 0) {
+            fprintf(stderr, "RidgeFill: mode %s completed %d prefix rows, %d exact tail rows, %d measured repetitions\n",
+                    g_ridgefill.ridgefill_mode.c_str(), p_fill, t.n_prompt - p_fill, params.reps);
         }
 
         if (p) {
@@ -2491,6 +2656,7 @@ int llama_bench(int argc, char ** argv) {
         ggml_threadpool_free_fn(threadpool);
     }
 
+    llama_ridgefill_free(rf);
     llama_model_free(lmodel);
 
     if (p) {

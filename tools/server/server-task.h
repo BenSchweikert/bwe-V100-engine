@@ -67,6 +67,24 @@ struct task_params {
 
     int32_t priority = 0; // two-user scheduling: a reader of higher priority has its prompt read first
 
+    bool    ridgefill      = true; // fill the prompt with RidgeFill, if the server has a projector
+    int32_t ridgefill_tail = 0;    // exact tail, 0 = server default
+    std::string ridgefill_mode = "speed";
+    float ridgefill_share = -1;
+    bool ridgefill_special_exact = false;
+    bool ridgefill_lexical = false;
+    int32_t ridgefill_lexical_window = 64;
+    int32_t ridgefill_lexical_min_words = 4;
+    int32_t ridgefill_lexical_span_rows = 80;
+    int32_t ridgefill_lexical_max_occurrences = 2;
+    int32_t ridgefill_header_rows = 0;
+    std::string ridgefill_qattn_window_mode = "last";
+    int32_t ridgefill_qattn_turn_cap = 256;
+    int32_t ridgefill_s1_window = 0;
+    double ridgefill_s1_factor = 1.0;
+    bool ridgefill_vtail = false;
+    int32_t ridgefill_vtail_rows = 512;
+
     int64_t t_max_prompt_ms  = -1; // TODO: implement
     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
 
@@ -590,9 +608,21 @@ struct server_prompt {
 
     std::list<common_prompt_checkpoint> checkpoints;
 
+    // the tokens before n_filled may hold approximate RidgeFill rows in the KV cache
+    int32_t n_filled = 0;
+    int32_t ridgefill_fill_start = 0;
+    std::string ridgefill_mode;
+    std::vector<llama_pos> ridgefill_rows;
+    int32_t ridgefill_vtail_rows = 0;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        n_filled = 0;
+        ridgefill_fill_start = 0;
+        ridgefill_mode.clear();
+        ridgefill_rows.clear();
+        ridgefill_vtail_rows = 0;
     }
 
     int n_tokens() const {
@@ -603,6 +633,11 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            n_filled,
+            ridgefill_fill_start,
+            ridgefill_mode,
+            ridgefill_rows,
+            ridgefill_vtail_rows,
         };
     }
 };

@@ -72,6 +72,120 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(INT32_MIN, INT32_MAX)
         ->set_desc("Two-user scheduling: among the requests reading their prompts, the higher priority is read first (default 0). Decode rounds always go first"));
 
+    add((new field_bool("ridgefill", params.ridgefill))
+        ->set_desc("Use RidgeFill (approximate prefill) for this prompt, if the server was started with --ridgefill"));
+
+    add((new field_num("ridgefill_tail", params.ridgefill_tail))
+        ->set_hard_limits(0, INT32_MAX)
+        ->set_desc("RidgeFill: number of last prompt tokens computed exactly, 0 = the server's --ridgefill-tail"));
+
+    add((new field_str("ridgefill_mode"))
+        ->set_desc("RidgeFill mode: off, speed, quality or quality+qattn")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto mode = data.at("ridgefill_mode").get<std::string>();
+            if (!common_ridgefill_mode_valid(mode)) {
+                throw std::invalid_argument("ridgefill_mode must be off, speed, quality or quality+qattn");
+            }
+            ctx.params.ridgefill_mode = mode;
+        }));
+
+    add((new field_num("ridgefill_share", params.ridgefill_share))
+        ->set_desc("RidgeFill: class row share in [0, 1]")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_share");
+            const double share = value.is_number() ? value.get<double>() : -1.0;
+            if (!(share >= 0 && share <= 1)) {
+                throw std::invalid_argument("ridgefill_share must be finite and in [0, 1]");
+            }
+            ctx.params.ridgefill_share = float(share);
+        }));
+    add((new field_bool("ridgefill_vtail", params.ridgefill_vtail))
+        ->set_desc("RidgeFill: rescale bulk-prefix V from the first exact tail rows"));
+    add((new field_num("ridgefill_s1_factor", params.ridgefill_s1_factor))
+        ->set_desc("RidgeFill S1 exact-row budget factor")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_s1_factor");
+            if (!value.is_number()) { throw std::invalid_argument("ridgefill_s1_factor must be a finite nonnegative number"); }
+            common_params selection;
+            common_ridgefill_set_option(selection, "--ridgefill-s1-factor", value.dump());
+            ctx.params.ridgefill_s1_factor = selection.ridgefill_s1_factor;
+        }));
+    add((new field_num("ridgefill_s1_window", params.ridgefill_s1_window))
+        ->set_desc("RidgeFill: ridgefill_s1_window")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_s1_window");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 0 || count > INT32_MAX) { throw std::invalid_argument("ridgefill_s1_window has an invalid row count"); }
+            ctx.params.ridgefill_s1_window = int32_t(count);
+        }));
+    add((new field_num("ridgefill_vtail_rows", params.ridgefill_vtail_rows))
+        ->set_desc("RidgeFill: ridgefill_vtail_rows")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_vtail_rows");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 1 || count > INT32_MAX) { throw std::invalid_argument("ridgefill_vtail_rows has an invalid row count"); }
+            ctx.params.ridgefill_vtail_rows = int32_t(count);
+        }));
+    add((new field_num("ridgefill_lexical_window", params.ridgefill_lexical_window))
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_lexical_window");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 1 || count > 4096) { throw std::invalid_argument("ridgefill_lexical_window must be an integer in [1, 4096]"); }
+            ctx.params.ridgefill_lexical_window = int32_t(count);
+        }));
+    add((new field_num("ridgefill_lexical_min_words", params.ridgefill_lexical_min_words))
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_lexical_min_words");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 2 || count > 4096) { throw std::invalid_argument("ridgefill_lexical_min_words must be an integer in [2, 4096]"); }
+            ctx.params.ridgefill_lexical_min_words = int32_t(count);
+        }));
+    add((new field_num("ridgefill_lexical_span_rows", params.ridgefill_lexical_span_rows))
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_lexical_span_rows");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 1 || count > 4096) { throw std::invalid_argument("ridgefill_lexical_span_rows must be an integer in [1, 4096]"); }
+            ctx.params.ridgefill_lexical_span_rows = int32_t(count);
+        }));
+    add((new field_num("ridgefill_lexical_max_occurrences", params.ridgefill_lexical_max_occurrences))
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_lexical_max_occurrences");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 1 || count > 4096) { throw std::invalid_argument("ridgefill_lexical_max_occurrences must be an integer in [1, 4096]"); }
+            ctx.params.ridgefill_lexical_max_occurrences = int32_t(count);
+        }));
+    add((new field_bool("ridgefill_lexical", params.ridgefill_lexical))
+        ->set_desc("RidgeFill: reserve rare question-matching prefix spans"));
+    add((new field_bool("ridgefill_special_exact", params.ridgefill_special_exact))
+        ->set_desc("RidgeFill quality: keep added/special token rows exact"));
+    add((new field_num("ridgefill_header_rows", params.ridgefill_header_rows))
+        ->set_desc("RidgeFill quality: exact rows after each added/special token")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_header_rows");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 0 || count > INT32_MAX) {
+                throw std::invalid_argument("ridgefill_header_rows must be an integer in [0, INT32_MAX]");
+            }
+            ctx.params.ridgefill_header_rows = int32_t(count);
+        }));
+    add((new field_num("ridgefill_qattn_turn_cap", params.ridgefill_qattn_turn_cap))
+        ->set_desc("RidgeFill turn question window: maximum query rows")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("ridgefill_qattn_turn_cap");
+            const double count = value.is_number_integer() ? value.get<double>() : -1.0;
+            if (count < 1 || count > INT32_MAX) {
+                throw std::invalid_argument("ridgefill_qattn_turn_cap must be an integer in [1, INT32_MAX]");
+            }
+            ctx.params.ridgefill_qattn_turn_cap = int32_t(count);
+        }));
+    add((new field_str("ridgefill_qattn_window_mode"))
+        ->set_desc("RidgeFill question window mode: last or turn")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto mode = data.at("ridgefill_qattn_window_mode").get<std::string>();
+            if (mode != "last" && mode != "turn") { throw std::invalid_argument("ridgefill_qattn_window_mode must be last or turn"); }
+            ctx.params.ridgefill_qattn_window_mode = mode;
+        }));
+
     // TODO: implement t_max_prompt_ms
     // add((new field_num("t_max_prompt_ms", params.t_max_prompt_ms))
 
@@ -533,6 +647,22 @@ task_params eval_llama_cmpl_schema(
     params.n_keep        = params_base.n_keep;
     params.n_predict     = params_base.n_predict;
     params.n_cache_reuse = params_base.n_cache_reuse;
+    params.ridgefill_tail = params_base.ridgefill_tail;
+    params.ridgefill_mode = params_base.ridgefill_mode;
+    params.ridgefill_s1_window = params_base.ridgefill_s1_window;
+    params.ridgefill_s1_factor = params_base.ridgefill_s1_factor;
+    params.ridgefill_vtail = params_base.ridgefill_vtail;
+    params.ridgefill_vtail_rows = params_base.ridgefill_vtail_rows;
+    params.ridgefill_share = params_base.ridgefill_share;
+    params.ridgefill_special_exact = params_base.ridgefill_special_exact;
+    params.ridgefill_lexical = params_base.ridgefill_lexical;
+    params.ridgefill_lexical_window = params_base.ridgefill_lexical_window;
+    params.ridgefill_lexical_min_words = params_base.ridgefill_lexical_min_words;
+    params.ridgefill_lexical_span_rows = params_base.ridgefill_lexical_span_rows;
+    params.ridgefill_lexical_max_occurrences = params_base.ridgefill_lexical_max_occurrences;
+    params.ridgefill_header_rows = params_base.ridgefill_header_rows;
+    params.ridgefill_qattn_window_mode = params_base.ridgefill_qattn_window_mode;
+    params.ridgefill_qattn_turn_cap = params_base.ridgefill_qattn_turn_cap;
     params.cache_prompt  = params_base.cache_prompt;
     params.antiprompt    = params_base.antiprompt;
     params.sse_ping_interval = params_base.sse_ping_interval;
@@ -571,6 +701,31 @@ task_params eval_llama_cmpl_schema(
                 params.sampling.reasoning_budget_forced.size());
     }
 
+    if (params.ridgefill && params.ridgefill_mode != "off" && (params.ridgefill_s1_window > 0 || params.ridgefill_vtail || params.ridgefill_lexical) && params_base.ridgefill_path.empty()) {
+        throw std::invalid_argument("RidgeFill: S1/vtail/lexical requires a server started with --ridgefill");
+    }
+    if (!params_base.ridgefill_path.empty()) {
+        common_params selection = params_base;
+        selection.ridgefill_s1_window = params.ridgefill_s1_window;
+        selection.ridgefill_s1_factor = params.ridgefill_s1_factor;
+        selection.ridgefill_vtail = params.ridgefill_vtail;
+        selection.ridgefill_vtail_rows = params.ridgefill_vtail_rows;
+        selection.ridgefill_share = params.ridgefill_share;
+        selection.ridgefill_special_exact = params.ridgefill_special_exact;
+        selection.ridgefill_lexical = params.ridgefill_lexical;
+        selection.ridgefill_lexical_window = params.ridgefill_lexical_window;
+        selection.ridgefill_lexical_min_words = params.ridgefill_lexical_min_words;
+        selection.ridgefill_lexical_span_rows = params.ridgefill_lexical_span_rows;
+        selection.ridgefill_lexical_max_occurrences = params.ridgefill_lexical_max_occurrences;
+        selection.ridgefill_header_rows = params.ridgefill_header_rows;
+        selection.ridgefill_qattn_window_mode = params.ridgefill_qattn_window_mode;
+        selection.ridgefill_qattn_turn_cap = params.ridgefill_qattn_turn_cap;
+        common_ridgefill_validate_options(selection, params.ridgefill ? params.ridgefill_mode : "off");
+        common_ridgefill_require_api_v2(selection, params.ridgefill ? params.ridgefill_mode : "off");
+    }
+    if (!params_base.ridgefill_path.empty() && params.n_cache_reuse != 0) {
+        throw std::invalid_argument("RidgeFill does not support n_cache_reuse (--cache-reuse); set it to 0");
+    }
     return params;
 }
 

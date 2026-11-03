@@ -15,6 +15,8 @@ add_library(${TARGET} STATIC
     server-common.h
     server-context.cpp
     server-context.h
+    server-ridgefill-sweep.cpp
+    server-ridgefill-sweep.h
     server-stream.cpp
     server-stream.h
     server-tools.cpp
