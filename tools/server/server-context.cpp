@@ -6946,30 +6946,34 @@ private:
                             }
                             const int32_t vtail_rows = mode != "off" && tparams.ridgefill_vtail ? std::min(tparams.ridgefill_vtail_rows, slot.task->n_tokens() - p_fill) : 0;
                             const int32_t cached_fill = std::min({slot.prompt.n_filled, p_fill, n_past});
-                            if (cached_fill > 0 && (slot.prompt.ridgefill_mode != mode || slot.prompt.ridgefill_vtail_rows != vtail_rows ||
-                                    !std::equal(slot.prompt.ridgefill_rows.begin(), std::lower_bound(slot.prompt.ridgefill_rows.begin(), slot.prompt.ridgefill_rows.end(), cached_fill),
-                                                rows.begin(), std::lower_bound(rows.begin(), rows.end(), cached_fill)))) {
+                            // Only a change in what the shared range must CONTAIN invalidates the cache: another mode or
+                            // another vtail. Neither a moved fill boundary nor another exact-row selection does: the cells
+                            // before both boundaries hold the same projections, cells between them were computed exactly,
+                            // which is at least as accurate as a fill, and a row that the new selection marks exact but
+                            // that is already cached simply keeps what it holds. Zeroing there re-read the whole prompt on
+                            // every chat step; the common case is a step whose delta is far smaller than the exact tail,
+                            // where the cached prefix already covers the whole fill region and nothing has to be filled.
+                            if (cached_fill > 0 && (slot.prompt.ridgefill_mode != mode || slot.prompt.ridgefill_vtail_rows != vtail_rows)) {
                                 n_past = 0;
                             }
-
-                            // A changed fill boundary can reuse only the common approximate prefix.
-                            if (slot.prompt.n_filled > 0 && slot.prompt.n_filled != p_fill && n_past > std::min(slot.prompt.n_filled, p_fill)) {
-                                const int32_t keep = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                                                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? 0 : std::min(slot.prompt.n_filled, p_fill);
-                                SLT_INF(slot, "RidgeFill: cached tokens up to %d are filled, reusing %d of %d cached tokens\n",
-                                        slot.prompt.n_filled, keep, n_past);
-                                n_past = keep;
+                            if (slot.prompt.n_filled > 0 && n_past > 0 && slot.prompt.n_filled != p_fill) {
+                                SLT_INF(slot, "RidgeFill: the fill boundary moved from %d to %d, reusing all %d cached tokens%s\n",
+                                        slot.prompt.n_filled, p_fill, n_past, p_fill <= n_past ? ", filling nothing" : "");
                             }
 
                             const int32_t retained_end = std::min(slot.prompt.n_filled, n_past);
                             const int32_t retained_start = std::min(slot.prompt.ridgefill_fill_start, retained_end);
                             slot.prompt.ridgefill_fill_start = p_fill > n_past && retained_start == retained_end ? n_past : retained_start;
-                            slot.prompt.n_filled = p_fill > n_past ? p_fill : retained_end;
+                            // every cached cell is covered, whether projected before or computed exactly
+                            slot.prompt.n_filled = std::max(n_past, p_fill);
                             slot.stats.n_prompt_filled = std::max(0, p_fill - n_past);
                             slot.prompt.ridgefill_mode = mode;
                             slot.prompt.ridgefill_vtail_rows = vtail_rows;
                             slot.prompt.ridgefill_rows = rows;
-                            if (!use_sweep) { ridgefill_report_prompt(slot, p_fill, rows); }
+                            if (!use_sweep) {
+                                const int32_t filled_now = std::max(0, p_fill - n_past);
+                                ridgefill_report_prompt(slot, filled_now, filled_now > 0 ? rows : std::vector<llama_pos>{});
+                            }
 
                             llama_ridgefill_seq_set(ctx_tgt, slot.id, p_fill > n_past ? p_fill : 0);
                             if (p_fill > n_past) {
