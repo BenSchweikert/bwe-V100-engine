@@ -6971,8 +6971,13 @@ private:
                             slot.prompt.ridgefill_vtail_rows = vtail_rows;
                             slot.prompt.ridgefill_rows = rows;
                             if (!use_sweep) {
-                                const int32_t filled_now = std::max(0, p_fill - n_past);
-                                ridgefill_report_prompt(slot, filled_now, filled_now > 0 ? rows : std::vector<llama_pos>{});
+                                // The report describes the fill region against its own offset, so a real fill reports
+                                // the whole region; one that reused the cache reports nothing filled.
+                                if (p_fill > n_past) {
+                                    ridgefill_report_prompt(slot, p_fill, rows);
+                                } else {
+                                    ridgefill_report_prompt(slot, 0, std::vector<llama_pos>{});
+                                }
                             }
 
                             llama_ridgefill_seq_set(ctx_tgt, slot.id, p_fill > n_past ? p_fill : 0);
