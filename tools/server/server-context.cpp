@@ -249,6 +249,21 @@ struct server_batch {
 struct server_slot {
     int id;
 
+    // [TAG_SLOT_AUTO] the prompt in front of this slot came from a snapshot: its memory holds the whole prefix, so the
+    // SWA path must not take it for a slid window and throw it away
+    bool auto_base = false;
+
+    // [TAG_SLOT_AUTO] the task a state was already written for: one per request
+    int auto_capture_task = -1;
+
+    // [TAG_SLOT_AUTO] the prompt position where the fill breaks, so a state can be taken exactly there: the point this
+    // prompt parted ways with the last one is where the next session starts from
+    int64_t auto_stop_at = -1;
+
+    // [TAG_SLOT_AUTO] this request lays the grid down: decided once, when its prompt arrives, because taking the strides
+    // moves the state set forward while the prefill runs
+    bool auto_bootstrap = false;
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -1617,6 +1632,503 @@ private:
         return true;
     }
 
+    // [TAG_SLOT_AUTO] the permanent prompt head (--slot-auto-name): what a client sends before its first user turn - a
+    // VSCode Copilot agent prompt is ~41k tokens of instructions, environment, tool definitions and skill list. Where two
+    // such prompts part ways is NOT near their end: the workspace path and the session's own blocks sit in the middle, and
+    // a recurrent target accepts a cached prefix only at its exact last token. So the head is kept as a CHAIN of states:
+    // one every slot_auto_stride tokens of the first prompt, plus one at its first user turn and one at the boundary of the
+    // previous prompt's divergence. A new prompt then starts from the longest of them that it still begins with - the
+    // longest common prefix any pair of prompts has
+    struct slot_auto_variant {
+        std::string  file;
+        llama_tokens tokens;
+        uint64_t     used = 0;
+    };
+    struct slot_auto_state {
+        std::string stem; // a variant's file is stem.<n>
+        std::vector<slot_auto_variant> v;
+        uint64_t    tick   = 0;
+        int64_t     lcp    = 0;  // the last request's common prefix with the best variant: where the next one is taken
+        size_t      best   = 0;  // the length of the state that request began with
+        int32_t     max    = 0;
+        bool        loaded = false;
+    } slot_auto;
+
+    static constexpr uint32_t SLOT_AUTO_VERSION = 4;
+    static constexpr int64_t  SLOT_AUTO_STRIDE  = 8192;
+    static constexpr int64_t  SLOT_AUTO_STEP    = 2048; // the least gain a state has to bring to be written
+
+    static size_t slot_auto_lcp(const llama_tokens & a, const llama_tokens & b) {
+        const size_t n = std::min(a.size(), b.size());
+        size_t i = 0;
+        while (i < n && a[i] == b[i]) {
+            ++i;
+        }
+        return i;
+    }
+
+    // the position of the client's first user turn in the rendered prompt (-1: none)
+    static int64_t slot_auto_user_start(const server_task & task) {
+        const int64_t n = (int64_t) task.tokens.size();
+        for (const auto & sp : task.params.message_spans.spans) {
+            if (sp.role == COMMON_CHAT_ROLE_USER && (int64_t) sp.pos > 0 && (int64_t) sp.pos < n) {
+                return (int64_t) sp.pos;
+            }
+        }
+        return -1;
+    }
+
+    // a variant file: header, the prompt tokens it covers, the target's state, the drafter's carry
+    bool slot_auto_read(const std::string & file, llama_tokens * toks,
+                        std::vector<uint8_t> * state, std::vector<uint8_t> * spec) const {
+        std::ifstream f(file, std::ios::binary);
+        if (!f) {
+            return false;
+        }
+        char     magic[8] = {};
+        uint32_t version  = 0;
+        int64_t  n_tokens = 0;
+        uint64_t n_state  = 0;
+        uint64_t n_spec   = 0;
+        f.read(magic, sizeof(magic));
+        f.read((char *) &version,  sizeof(version));
+        f.read((char *) &n_tokens, sizeof(n_tokens));
+        f.read((char *) &n_state,  sizeof(n_state));
+        f.read((char *) &n_spec,   sizeof(n_spec));
+        if (!f || memcmp(magic, "BWEPFX04", 8) != 0 || version != SLOT_AUTO_VERSION ||
+                n_tokens <= 0 || n_tokens > ((int64_t) 1 << 24) || n_state == 0) {
+            return false;
+        }
+        if (toks != nullptr) {
+            toks->resize((size_t) n_tokens);
+            f.read((char *) toks->data(), (std::streamsize) (sizeof(llama_token) * n_tokens));
+            if (!f) {
+                return false;
+            }
+        } else {
+            f.seekg((std::streamoff) (sizeof(llama_token) * n_tokens), std::ios::cur);
+        }
+        if (state != nullptr) {
+            state->resize((size_t) n_state);
+            f.read((char *) state->data(), (std::streamsize) n_state);
+            if (!f) {
+                return false;
+            }
+        } else {
+            f.seekg((std::streamoff) n_state, std::ios::cur);
+        }
+        if (spec != nullptr) {
+            spec->resize((size_t) n_spec);
+            if (n_spec > 0) {
+                f.read((char *) spec->data(), (std::streamsize) n_spec);
+                if (!f) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // the states on disk, oldest first
+    void slot_auto_scan() {
+        slot_auto.v.clear();
+        std::error_code ec;
+        std::filesystem::directory_iterator it(params_base.slot_save_path, ec);
+        if (ec) {
+            return;
+        }
+        const std::string base = std::filesystem::path(slot_auto.stem).filename().string();
+        for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (ec) {
+                break;
+            }
+            const std::string name = it->path().filename().string();
+            if (name.size() <= base.size() + 1 || name.compare(0, base.size(), base) != 0 || name[base.size()] != '.') {
+                continue;
+            }
+            const std::string suffix = name.substr(base.size() + 1);
+            bool digits = !suffix.empty();
+            for (const char c : suffix) {
+                digits = digits && c >= '0' && c <= '9';
+            }
+            if (!digits) {
+                continue;
+            }
+            slot_auto_variant var;
+            var.file = it->path().string();
+            if (!slot_auto_read(var.file, &var.tokens, nullptr, nullptr)) {
+                SRV_WRN("prefix snapshot: %s is not a state of this build - ignored\n", var.file.c_str());
+                continue;
+            }
+            const auto t = std::filesystem::last_write_time(it->path(), ec);
+            var.used = ec ? 0 : (uint64_t) t.time_since_epoch().count();
+            slot_auto.v.push_back(std::move(var));
+        }
+        std::sort(slot_auto.v.begin(), slot_auto.v.end(),
+                [](const slot_auto_variant & a, const slot_auto_variant & b) { return a.used < b.used; });
+        slot_auto.tick = slot_auto.v.empty() ? 0 : slot_auto.v.back().used;
+    }
+
+    // whether a state of this length is held (whatever its content)
+    bool slot_auto_has_size(size_t n) const {
+        for (const auto & var : slot_auto.v) {
+            if (var.tokens.size() == n) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // a state for these tokens, unless one is held already (the same boundary of the same head)
+    int slot_auto_find(const llama_tokens & toks) const {
+        for (size_t i = 0; i < slot_auto.v.size(); ++i) {
+            if (slot_auto.v[i].tokens.size() == toks.size() && slot_auto_lcp(slot_auto.v[i].tokens, toks) == toks.size()) {
+                return (int) i;
+            }
+        }
+        return -1;
+    }
+
+    bool slot_auto_write(const llama_tokens & toks, const std::vector<uint8_t> & state, const std::vector<uint8_t> & spec) {
+        const int have = slot_auto_find(toks);
+        if (have >= 0) {
+            slot_auto.v[have].used = ++slot_auto.tick;
+            return true; // the same boundary of the same head: the state is one token prefix either way
+        }
+        // the least recently used state goes when the set is full (the largest of a chain is the last to be reached)
+        while (slot_auto.max > 0 && (int32_t) slot_auto.v.size() >= slot_auto.max) {
+            size_t drop = 0;
+            for (size_t i = 1; i < slot_auto.v.size(); ++i) {
+                if (slot_auto.v[i].used < slot_auto.v[drop].used) {
+                    drop = i;
+                }
+            }
+            std::error_code ec;
+            SRV_INF("prefix snapshot: dropping the least recently used state (%zu tokens)\n", slot_auto.v[drop].tokens.size());
+            std::filesystem::remove(slot_auto.v[drop].file, ec);
+            slot_auto.v.erase(slot_auto.v.begin() + (std::ptrdiff_t) drop);
+        }
+
+        std::error_code ec;
+        const std::string file = slot_auto.stem + "." + std::to_string(++slot_auto.tick);
+        const std::string tmp  = file + ".tmp";
+
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            SRV_WRN("prefix snapshot: cannot write %s\n", tmp.c_str());
+            return false;
+        }
+        const char     magic[8] = { 'B', 'W', 'E', 'P', 'F', 'X', '0', '4' };
+        const uint32_t version  = SLOT_AUTO_VERSION;
+        const int64_t  n_tokens = (int64_t) toks.size();
+        const uint64_t n_state  = state.size();
+        const uint64_t n_spec   = spec.size();
+        f.write(magic, sizeof(magic));
+        f.write((const char *) &version,  sizeof(version));
+        f.write((const char *) &n_tokens, sizeof(n_tokens));
+        f.write((const char *) &n_state,  sizeof(n_state));
+        f.write((const char *) &n_spec,   sizeof(n_spec));
+        f.write((const char *) toks.data(),  (std::streamsize) (sizeof(llama_token) * n_tokens));
+        f.write((const char *) state.data(), (std::streamsize) n_state);
+        f.write((const char *) spec.data(),  (std::streamsize) n_spec);
+        f.close();
+        std::filesystem::rename(tmp, file, ec);
+        if (ec) {
+            SRV_WRN("prefix snapshot: cannot rename %s: %s\n", tmp.c_str(), ec.message().c_str());
+            return false;
+        }
+
+        slot_auto_variant var;
+        var.file   = file;
+        var.tokens = toks;
+        var.used   = slot_auto.tick;
+        slot_auto.v.push_back(std::move(var));
+
+        SRV_INF("prefix snapshot: took a %zu-token state (%.1f MiB, %zu states) - a prompt that starts with it prefills "
+                "only its own tail\n", toks.size(), n_state / 1024.0 / 1024.0, slot_auto.v.size());
+        return true;
+    }
+
+    // the longest state the prompt still begins with, -1 when none is
+    int slot_auto_match(const llama_tokens & cur, size_t * lcp_out = nullptr) const {
+        int    best   = -1;
+        size_t best_n = 0;
+        size_t lcp_max = 0;
+        for (size_t i = 0; i < slot_auto.v.size(); ++i) {
+            const llama_tokens & t = slot_auto.v[i].tokens;
+            const size_t lcp = slot_auto_lcp(t, cur);
+            lcp_max = std::max(lcp_max, lcp);
+            if (t.size() <= best_n || t.size() > lcp) {
+                continue;
+            }
+            best   = (int) i;
+            best_n = t.size();
+        }
+        if (lcp_out != nullptr) {
+            *lcp_out = lcp_max;
+        }
+        return best;
+    }
+
+    bool slot_auto_holds(const server_slot & slot, const llama_tokens & toks) const {
+        if (slot.prompt.tokens.empty() || (int64_t) toks.size() > slot.n_ctx) {
+            return false;
+        }
+        const llama_tokens have = slot.prompt.tokens.get_text_tokens();
+        return have.size() == toks.size() && slot_auto_lcp(toks, have) == have.size() &&
+            llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) >= (llama_pos) toks.size() - 1;
+    }
+
+    // the slot carries a state of the snapshot (or nothing): not a conversation of its own
+    bool slot_auto_is_state(const server_slot & slot) const {
+        if (slot.prompt.tokens.empty()) {
+            return true;
+        }
+        const llama_tokens have = slot.prompt.tokens.get_text_tokens();
+        for (const auto & var : slot_auto.v) {
+            if (have.size() == var.tokens.size() && slot_auto_lcp(var.tokens, have) == have.size()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // puts a state into the slot
+    bool slot_auto_restore_into(server_slot & slot, size_t idx) {
+        const llama_tokens & toks = slot_auto.v[idx].tokens;
+        if (toks.empty() || (int64_t) toks.size() >= slot.n_ctx) {
+            return false;
+        }
+        std::vector<uint8_t> state;
+        std::vector<uint8_t> carry;
+        if (!slot_auto_read(slot_auto.v[idx].file, nullptr, &state, &carry)) {
+            SRV_WRN("prefix snapshot: %s cannot be read\n", slot_auto.v[idx].file.c_str());
+            return false;
+        }
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
+        const size_t n_set = llama_state_seq_set_data(ctx_tgt, state.data(), state.size(), slot.id);
+        if (n_set != state.size()) {
+            SRV_WRN("prefix snapshot: slot %d: the state of %s does not load (%zu of %zu bytes)\n",
+                    slot.id, slot_auto.v[idx].file.c_str(), n_set, state.size());
+            // a partial state under these tokens would abort the next seq_rm: the slot starts empty instead
+            slot.prompt.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+            return false;
+        }
+        if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) < (llama_pos) toks.size() - 1) {
+            SRV_WRN("prefix snapshot: slot %d: the restored state ends before its tokens (pos_max = %d, %zu tokens)\n",
+                    slot.id, (int) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id), toks.size());
+            slot.prompt.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+            return false;
+        }
+        if (spec && !carry.empty()) {
+            common_speculative_set_state(spec.get(), slot.id, carry);
+        }
+        slot.prompt.clear();
+        slot.prompt.tokens = server_tokens(toks, mctx != nullptr);
+        slot.auto_base = true;
+        slot_auto.v[idx].used = ++slot_auto.tick;
+        SLT_INF(slot, "read the %zu-token state into the slot (%.1f MiB)\n", toks.size(), state.size() / 1024.0 / 1024.0);
+        return true;
+    }
+
+    // takes the state at n_start, where the memory holds exactly the prompt's first n_start tokens
+    void slot_auto_capture(server_slot & slot, int64_t n_start) {
+        if (!slot.task || slot.task->tokens.has_media() || n_start <= 0) {
+            return;
+        }
+        slot.auto_capture_task = slot.task->id;
+        const size_t sz = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (sz == 0) {
+            SRV_WRN("prefix snapshot: the state of slot %d has no size\n", slot.id);
+            return;
+        }
+        std::vector<uint8_t> state(sz);
+        if (llama_state_seq_get_data_ext(ctx_tgt, state.data(), sz, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != sz) {
+            SRV_WRN("prefix snapshot: the state of slot %d does not copy\n", slot.id);
+            return;
+        }
+        std::vector<uint8_t> carry;
+        if (common_speculative_state_valid(spec.get(), slot.id, slot.prompt.tokens.pos_next(n_start))) {
+            common_speculative_get_state(spec.get(), slot.id, carry);
+        }
+
+        const llama_tokens all = slot.task->tokens.get_text_tokens();
+        const llama_tokens toks(all.begin(), all.begin() + (size_t) n_start);
+        if (slot_auto_write(toks, state, carry)) {
+            slot_auto.best = std::max(slot_auto.best, toks.size());
+        }
+    }
+
+    // the prefill reaches n_start with n_cur tokens of this batch: take the states of the head here
+    void slot_auto_offer(server_slot & slot, int64_t n_start, int64_t n_cur) {
+        if (slot_auto.stem.empty() || !slot_auto.loaded || n_cur <= 0 || n_start <= 0) {
+            return;
+        }
+        if (!params_base.slot_auto_save || !slot.task || slot.task->is_child() || slot.task->tokens.has_media()) {
+            return;
+        }
+        const int64_t n_user = slot_auto_user_start(*slot.task);
+        const int64_t n_min  = std::max<int64_t>(1, params_base.slot_auto_min_prefix);
+        if (n_user < n_min || n_start > n_user) {
+            return; // only the head is kept, and only where it is long enough to pay
+        }
+
+        const llama_tokens cur = slot.task->tokens.get_text_tokens();
+
+        // a state is a 1.5 GB copy out of the device and onto the disk, so it is taken only where it buys a real step:
+        //  - the grid (every stride, and the head's end) for a prompt whose head end no state covers yet: the first
+        //    request of a seat pays it once, and every later request starts from the best of them,
+        //  - after that only where the last prompt parted ways, when that is SLOT_AUTO_STEP past the best state, and at
+        //    most one per request
+        const bool bootstrap = slot.auto_bootstrap;
+        if (!bootstrap && slot.auto_capture_task == slot.task->id) {
+            return;
+        }
+        if (bootstrap && slot.auto_stop_at == n_start && n_start != n_user) {
+            slot.auto_stop_at = -1; // no break while the grid is being laid down
+        }
+        const bool at_stride = bootstrap && n_start % SLOT_AUTO_STRIDE == 0 && !slot_auto_has_size((size_t) n_start);
+        const bool at_end    = bootstrap && n_start == n_user;
+        const bool at_lcp    = slot_auto.lcp > 0 && n_start <= slot_auto.lcp && slot_auto.lcp < n_start + n_cur &&
+            slot_auto.lcp >= (int64_t) slot_auto.best + SLOT_AUTO_STEP;
+        if (!at_end && !at_stride && !at_lcp) {
+            return;
+        }
+        if (n_start < n_min) {
+            return;
+        }
+
+        llama_tokens toks(cur.begin(), cur.begin() + (size_t) n_start);
+        if (slot_auto_find(toks) >= 0) {
+            return; // this boundary is held
+        }
+        if (at_end && slot_auto.v.empty()) {
+            SRV_INF("prefix snapshot: nothing known yet - taking the head of this prompt (%" PRId64 " tokens)\n", n_start);
+        }
+        slot_auto_capture(slot, n_start);
+    }
+
+    // a request arrives: if its prompt begins with a state, the slot starts from it
+    void slot_auto_adopt(server_slot & slot, const server_tokens & task_tokens) {
+        if (slot_auto.stem.empty() || !slot_auto.loaded || task_tokens.has_media()) {
+            return;
+        }
+        const llama_tokens cur = task_tokens.get_text_tokens();
+        if (cur.empty()) {
+            return;
+        }
+        size_t lcp = 0;
+        const int idx = slot_auto_match(cur, &lcp);
+        slot.auto_bootstrap = slot_auto.v.empty() || slot_auto.best < cur.size() / 2;
+
+        const int64_t lcp_prev = slot_auto.lcp;
+        slot_auto.lcp  = (int64_t) lcp;
+        slot_auto.best = idx < 0 ? 0 : slot_auto.v[idx].tokens.size();
+
+        // the fill breaks where this prompt parted ways with the previous one, so a state can be taken exactly there -
+        // that is the position the next session of this shape starts from. Where the two prompts agree is the LOWER of
+        // the two boundaries: a client block that varies inside itself (a timestamp) moves the divergence a few tokens
+        // from session to session, and the first of them is the one every later session still begins with
+        int64_t stop = slot_auto.lcp;
+        if (lcp_prev > 0 && lcp_prev < stop) {
+            stop = lcp_prev;
+        }
+        if (stop > 0 && stop >= (int64_t) slot_auto.best + SLOT_AUTO_STEP && stop < (int64_t) cur.size()) {
+            slot.auto_stop_at = stop;
+        }
+        if (idx < 0) {
+            SRV_INF("prefix snapshot: no state covers this prompt (it shares %zu tokens with the closest of %zu)\n",
+                    lcp, slot_auto.v.size());
+            return;
+        }
+        const llama_tokens & toks = slot_auto.v[idx].tokens;
+        slot_auto.v[idx].used = ++slot_auto.tick;
+
+        if (!params_base.slot_auto_restore) {
+            return; // off
+        }
+        if (slot_auto_holds(slot, toks)) {
+            return; // the slot already carries it
+        }
+        // the slot's tokens are not backed by its memory: a partial seq_rm of the hybrid target would abort
+        if (!slot.prompt.tokens.empty() &&
+                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) < (llama_pos) slot.prompt.tokens.size() - 1) {
+            slot.prompt.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+        }
+        // a slot prefix that only partly matches this prompt is worth less than the state: the drafter's carry belongs
+        // to the slot's own end, so a hybrid target reads such a prefix from the start anyway (see the speculative
+        // state guard in pre_decode). Only a prompt that begins with all of the slot's tokens beats the state
+        if (!slot.prompt.tokens.empty()) {
+            const llama_tokens have = slot.prompt.tokens.get_text_tokens();
+            if (have.size() >= toks.size() && slot_auto_lcp(have, cur) == have.size()) {
+                return;
+            }
+        }
+        slot_auto_restore_into(slot, (size_t) idx);
+    }
+
+    // startup: states into the slots, so the first request of a session hits one
+    void slot_auto_restore_slots() {
+        slot_auto.max = std::max<int32_t>(12, params_base.n_parallel * 3);
+        if (params_base.slot_auto_name.empty()) {
+            return;
+        }
+        if (params_base.slot_save_path.empty()) {
+            SRV_WRN("%s", "--slot-auto-name needs --slot-save-path: the prefix snapshot is off\n");
+            return;
+        }
+        slot_auto.stem   = params_base.slot_save_path + params_base.slot_auto_name;
+        slot_auto.loaded = true;
+        slot_auto_scan();
+
+        if (slot_auto.v.empty()) {
+            SRV_INF("prefix snapshot: no state yet in %s.<n> - the first session of each workspace takes one\n",
+                    slot_auto.stem.c_str());
+            return;
+        }
+        for (const auto & slot : slots) {
+            if (!slot.prompt.tokens.empty()) {
+                SRV_INF("%s", "prefix snapshot: a slot holds a prompt already, not restored\n");
+                return;
+            }
+        }
+        if (!params_base.slot_auto_restore) {
+            SRV_INF("prefix snapshot: %zu states known, not restored (--no-slot-auto-restore)\n", slot_auto.v.size());
+            return;
+        }
+
+        // the maximal states (a chain's longest) of the most recent heads, newest first
+        std::vector<size_t> cand;
+        for (size_t i = 0; i < slot_auto.v.size(); ++i) {
+            const llama_tokens & t = slot_auto.v[i].tokens;
+            bool maximal = true;
+            for (size_t j = 0; j < slot_auto.v.size() && maximal; ++j) {
+                if (j != i && slot_auto.v[j].tokens.size() > t.size() &&
+                        slot_auto_lcp(slot_auto.v[j].tokens, t) == t.size()) {
+                    maximal = false;
+                }
+            }
+            if (maximal) {
+                cand.push_back(i);
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [this](size_t a, size_t b) { return slot_auto.v[a].used > slot_auto.v[b].used; });
+
+        const int64_t t_start = ggml_time_us();
+        size_t n_restored = 0;
+        for (size_t k = 0; k < cand.size() && k < slots.size(); ++k) {
+            if (slot_auto_restore_into(slots[k], cand[k])) {
+                ++n_restored;
+            }
+        }
+        SRV_INF("prefix snapshot: %zu of %zu states restored into %zu slots in %.0f ms - a prompt that starts with one of "
+                "them prefills only its own tail\n",
+                n_restored, slot_auto.v.size(), slots.size(), (ggml_time_us() - t_start) / 1000.0);
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -2017,6 +2529,9 @@ private:
             slot.reset();
         }
 
+        // [TAG_SLOT_AUTO] the permanent prefix: every slot starts with it
+        slot_auto_restore_slots();
+
         {
             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
             trace = LLAMA_TRACE ? atoi(LLAMA_TRACE) : 0;
@@ -2107,7 +2622,7 @@ private:
             }
             tu_peer_rows = llama_decode_job_peer_rows(ctx_tgt);
             tu_publish();
-            LOG_WRN("[scheduler] startup: tu_capable=%d tu_engaged=%d can_run=%d tu_policy_on=%d n_parallel=%d mctx=%d kv_unified=%d n_ctx=%d n_ctx_slot=%d n_batch=%d n_ubatch=%d type_k=%d type_v=%d force=%d slice_ms=%d group=%d one_sync=%d\n",
+            LOG_TRC("[scheduler] startup: tu_capable=%d tu_engaged=%d can_run=%d tu_policy_on=%d n_parallel=%d mctx=%d kv_unified=%d n_ctx=%d n_ctx_slot=%d n_batch=%d n_ubatch=%d type_k=%d type_v=%d force=%d slice_ms=%d group=%d one_sync=%d\n",
                     (int) tu_capable, (int) tu_engaged, (int) can_run, (int) tu_policy.on,
                     params_base.n_parallel, (int) (mctx != nullptr), (int) params_base.kv_unified,
                     (int) llama_n_ctx(ctx_tgt), n_ctx_slot(), (int) llama_n_batch(ctx_tgt), (int) llama_n_ubatch(ctx_tgt),
@@ -2322,7 +2837,7 @@ private:
             ret = get_slot_by_id(task.id_slot);
             // the job's slot is not touched before the job ends
             if (ret && ret->held()) {
-                LOG_WRN("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=-1 reason=by_id_tu_owned task_tokens=%d\n",
+                LOG_TRC("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=-1 reason=by_id_tu_owned task_tokens=%d\n",
                         ggml_time_us(), task.id, task.id_slot, task.n_tokens());
                 return nullptr;
             }
@@ -2433,7 +2948,7 @@ private:
         }
 
         if (task.type == SERVER_TASK_TYPE_COMPLETION) {
-            LOG_WRN("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=%d reason=%s t_last_used=%" PRId64 " slot_prompt_tokens=%d task_tokens=%d\n",
+            LOG_TRC("[scheduler] slot_select: t_us=%" PRId64 " id_task=%d req_id_slot=%d chosen_slot=%d reason=%s t_last_used=%" PRId64 " slot_prompt_tokens=%d task_tokens=%d\n",
                     ggml_time_us(), task.id, task.id_slot, ret ? ret->id : -1, select_reason,
                     ret ? ret->t_last_used : (int64_t) -1, ret ? ret->prompt.n_tokens() : 0, task.n_tokens());
         }
@@ -2516,7 +3031,7 @@ private:
                                 n_packed = llama_kv_pack_seqs(ctx_tgt, seqs.data(), seqs.size());
                             }
                         }
-                        LOG_WRN("[scheduler] cache_restore_room: t_us=%" PRId64 " slot=%d entry=%zu tokens, free=%u + own %zu, cleared=%zu, packed=%u: %s\n",
+                        LOG_TRC("[scheduler] cache_restore_room: t_us=%" PRId64 " slot=%d entry=%zu tokens, free=%u + own %zu, cleared=%zu, packed=%u: %s\n",
                                 ggml_time_us(), ret->id, n_entry, n_free, n_own, n_cleared, n_packed, restore ? "restore" : "no room, skipped");
                     }
                 }
@@ -2529,7 +3044,7 @@ private:
 
                 const size_t n_after = ret->prompt.tokens.size();
                 const size_t lcp     = ret->prompt.tokens.get_common_prefix(task.tokens);
-                LOG_WRN("[scheduler] prompt_cache: t_us=%" PRId64 " slot=%d saved=%zu tokens, loaded=%d (%zu tokens, %zu of them this prompt's), entries=%zu (%.1f MiB), %.1f ms\n",
+                LOG_TRC("[scheduler] prompt_cache: t_us=%" PRId64 " slot=%d saved=%zu tokens, loaded=%d (%zu tokens, %zu of them this prompt's), entries=%zu (%.1f MiB), %.1f ms\n",
                         ggml_time_us(), ret->id, saved ? n_before : (size_t) 0, lcp > lcp_before ? 1 : 0, n_after, lcp,
                         prompt_cache->states.size(), prompt_cache->size() / 1048576.0, (ggml_time_us() - t_start) / 1000.0);
             }
@@ -2654,6 +3169,10 @@ private:
             return false;
         }
 
+        // [TAG_SLOT_AUTO] the slot holds nothing and the prompt starts with the permanent prefix: the cells come from
+        // the snapshot, no prefill
+        slot_auto_adopt(slot, task.tokens);
+
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
         // initialize samplers
@@ -2741,7 +3260,7 @@ private:
         n_empty_consecutive = 0;
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
-        LOG_WRN("[scheduler] task_launch: t_us=%" PRId64 " id_task=%d slot=%d req_id_slot=%d task_tokens=%d n_predict=%d priority=%d cache_prompt=%d slot_cached_tokens=%d pos_min=%d pos_max=%d tu_eligible=%d\n",
+        LOG_TRC("[scheduler] task_launch: t_us=%" PRId64 " id_task=%d slot=%d req_id_slot=%d task_tokens=%d n_predict=%d priority=%d cache_prompt=%d slot_cached_tokens=%d pos_min=%d pos_max=%d tu_eligible=%d\n",
                 ggml_time_us(), slot.task->id, slot.id, slot.task->id_slot, slot.task->n_tokens(),
                 slot.n_predict_max, slot.task->params.priority, (int) slot.task->params.cache_prompt,
                 slot.prompt.n_tokens(),
@@ -3008,7 +3527,7 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
-        LOG_WRN("[scheduler] task_finish: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d n_gen=%d prompt_ms=%.2f gen_ms=%.2f draft_acc=%d/%d verif_steps=%d\n",
+        LOG_TRC("[scheduler] task_finish: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d n_gen=%d prompt_ms=%.2f gen_ms=%.2f draft_acc=%d/%d verif_steps=%d\n",
                 ggml_time_us(), slot.task ? slot.task->id : -1, slot.id,
                 slot.task ? slot.task->n_tokens() : 0, (int) slot.stats.n_prompt_cached,
                 (int) slot.stats.n_gen, (double) slot.stats.t_prompt_ms(), slot.stats.t_gen_us() / 1000.0,
@@ -3359,7 +3878,7 @@ private:
                     diag_declined_id    = task.id;
                     diag_declined_count = 1;
                     diag_declined_t0_us = now_us;
-                    LOG_WRN("[scheduler] task_declined_yielding: t_us=%" PRId64 " id_task=%d req_id_slot=%d task_tokens=%d\n",
+                    LOG_TRC("[scheduler] task_declined_yielding: t_us=%" PRId64 " id_task=%d req_id_slot=%d task_tokens=%d\n",
                             now_us, task.id, task.id_slot, task.n_tokens());
                 } else {
                     diag_declined_count++;
@@ -3371,7 +3890,7 @@ private:
 
         if (!is_yielding && task.type == SERVER_TASK_TYPE_COMPLETION && diag_declined_id == task.id && diag_declined_count > 0) {
             const int64_t now_us = ggml_time_us();
-            LOG_WRN("[scheduler] task_admitted_after_yield: t_us=%" PRId64 " id_task=%d req_id_slot=%d declined_count=%d yield_wait_ms=%.3f\n",
+            LOG_TRC("[scheduler] task_admitted_after_yield: t_us=%" PRId64 " id_task=%d req_id_slot=%d declined_count=%d yield_wait_ms=%.3f\n",
                     now_us, task.id, task.id_slot, diag_declined_count, (now_us - diag_declined_t0_us) / 1000.0);
             diag_declined_id    = -1;
             diag_declined_count = 0;
@@ -3406,7 +3925,7 @@ private:
 
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
-                        LOG_WRN("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d reason=no_slot_available task_tokens=%d\n",
+                        LOG_TRC("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d reason=no_slot_available task_tokens=%d\n",
                                 ggml_time_us(), id_task, task.id_slot, task.n_tokens());
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
@@ -3415,7 +3934,7 @@ private:
 
                     if (slot->is_processing() || slot->held()) {
                         // if requested slot is unavailable, we defer this task for processing later
-                        LOG_WRN("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d slot=%d reason=%s task_tokens=%d\n",
+                        LOG_TRC("[scheduler] task_deferred: t_us=%" PRId64 " id_task=%d req_id_slot=%d slot=%d reason=%s task_tokens=%d\n",
                                 ggml_time_us(), id_task, task.id_slot, slot->id,
                                 slot->bg_saving ? "slot_bg_saving" : slot->tu_owned ? "slot_tu_owned" : "slot_processing", task.n_tokens());
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
@@ -5202,7 +5721,7 @@ private:
                              ",rem=" + std::to_string(readers[i].remaining) +
                              ",st=" + std::to_string((int) readers[i].slot->state) + ")";
                 }
-                LOG_WRN("[scheduler] tu_order: t_us=%" PRId64 " tu_engaged=%d tu_job_active=%d tu_job_slot=%d n_readers=%d tu_pick=%d readers=[%s]\n",
+                LOG_TRC("[scheduler] tu_order: t_us=%" PRId64 " tu_engaged=%d tu_job_active=%d tu_job_slot=%d n_readers=%d tu_pick=%d readers=[%s]\n",
                         ggml_time_us(), (int) tu_engaged, (int) tu_job.active,
                         tu_job.active && tu_job.slot ? tu_job.slot->id : -1,
                         cur_n_readers, cur_pick_slot, r_str.c_str());
@@ -5438,7 +5957,7 @@ private:
             tu_adapt.id_task = slot.task ? slot.task->id : -1;
             tu_adapt.ms_rl   = tu_job.group_ms / tu_job.group_rowlayers;
         }
-        LOG_WRN("TU job: slot %d, tokens %d, ubatches %d, groups %d, peer rounds %d, joint rounds %d, service ms %.1f, drafter ms %.1f, overhead ms %.1f, longest slice ms %.1f, rs_idx %d, steps %d, group us/row-layer %.1f, rounds per group %d, next rows %d\n",
+        LOG_TRC("TU job: slot %d, tokens %d, ubatches %d, groups %d, peer rounds %d, joint rounds %d, service ms %.1f, drafter ms %.1f, overhead ms %.1f, longest slice ms %.1f, rs_idx %d, steps %d, group us/row-layer %.1f, rounds per group %d, next rows %d\n",
                 slot.id, info.n_tokens, info.n_ubatches, info.n_groups, tu_job.peer_rounds, tu_job.joint_rounds,
                 tu_job.service_ms, tu_job.drafter_ms, info.t_host_ms, tu_job.longest_slice_ms, info.rs_idx, tu_job.steps,
                 1000.0*tu_adapt.ms_rl, tu_job.rounds_per_group, tu_gen_job_rows_for(slot));
@@ -5851,7 +6370,7 @@ private:
                     static int last_pick_task = -1;
                     const int cur_pick_task = tu_pick->task ? tu_pick->task->id : -1;
                     if (slot.id != last_skip_slot || slot.task->id != last_skip_task || cur_pick_task != last_pick_task) {
-                        LOG_WRN("[scheduler] pre_decode_skip_reader: t_us=%" PRId64 " skipped_slot=%d skipped_task=%d skipped_rem=%d tu_pick_slot=%d tu_pick_task=%d tu_job_active=%d\n",
+                        LOG_TRC("[scheduler] pre_decode_skip_reader: t_us=%" PRId64 " skipped_slot=%d skipped_task=%d skipped_rem=%d tu_pick_slot=%d tu_pick_task=%d tu_job_active=%d\n",
                                 ggml_time_us(), slot.id, slot.task->id, tu_remaining(slot),
                                 tu_pick->id, cur_pick_task, (int) tu_job.active);
                         last_skip_slot = slot.id;
@@ -6085,7 +6604,9 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                // [TAG_SLOT_AUTO] a prefix restored from a snapshot holds the whole head: pos_min is
+                                // 0, and no checkpoint has to make up for a slid window
+                                if (pos_min >= pos_min_thold && !slot.auto_base) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -6156,6 +6677,8 @@ private:
                                 }
                             }
                         }
+
+                        slot.auto_base = false;
 
                         // [TAG_PROMPT_LOGITS]
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
@@ -6263,7 +6786,7 @@ private:
                         uint32_t room = llama_kv_room(ctx_tgt, slot.id);
                         if (n_add > 0 && (uint64_t) n_add > room && llama_kv_compact_seq(ctx_tgt, slot.id, (uint32_t) n_add)) {
                             room = llama_kv_room(ctx_tgt, slot.id);
-                            LOG_WRN("[scheduler] kv_compact_prefix: t_us=%" PRId64 " slot=%d cached=%d n_add=%d room=%u\n",
+                            LOG_TRC("[scheduler] kv_compact_prefix: t_us=%" PRId64 " slot=%d cached=%d n_add=%d room=%u\n",
                                     ggml_time_us(), slot.id, slot.prompt.n_tokens(), n_add, room);
                         }
                         if (kv_pack && n_add > 0 && (uint64_t) n_add > room) {
@@ -6294,7 +6817,7 @@ private:
                                 if ((uint64_t) n_add > room && llama_kv_compact_seq(ctx_tgt, slot.id, (uint32_t) n_add)) {
                                     room = llama_kv_room(ctx_tgt, slot.id);
                                 }
-                                LOG_WRN("[scheduler] kv_pack: t_us=%" PRId64 " slot=%d moved=%u cells of %zu sequences in %.1f ms, n_add=%d room=%u\n",
+                                LOG_TRC("[scheduler] kv_pack: t_us=%" PRId64 " slot=%d moved=%u cells of %zu sequences in %.1f ms, n_add=%d room=%u\n",
                                         ggml_time_us(), slot.id, moved, seqs.size(), (ggml_time_us() - t0)/1000.0, n_add, room);
                             }
                         }
@@ -6339,6 +6862,23 @@ private:
                             auto lru = [](const server_slot * a, const server_slot * b) { return a->t_last_used < b->t_last_used; };
                             std::sort(idle.begin(),   idle.end(),   lru);
                             std::sort(longer.begin(), longer.end(), lru);
+                            // [TAG_SLOT_AUTO] a restored shape is what the next session of its workspace starts from:
+                            // it is the last thing the cache gives up for room
+                            {
+                                auto shapes_last = [this](std::vector<server_slot *> & v) {
+                                    std::vector<server_slot *> keep;
+                                    std::vector<server_slot *> rest;
+                                    for (auto * s : v) {
+                                        (slot_auto_is_state(*s) ? keep : rest).push_back(s);
+                                    }
+                                    if (!rest.empty()) {
+                                        v = rest;
+                                        v.insert(v.end(), keep.begin(), keep.end());
+                                    }
+                                };
+                                shapes_last(idle);
+                                shapes_last(longer);
+                            }
                             const size_t n_shorter = idle.size();
                             if (prompt_cache) {
                                 idle.insert(idle.end(), longer.begin(), longer.end());
@@ -6357,14 +6897,14 @@ private:
                                 if (sv == 2) {
                                     pending += (int64_t) n_was;
                                     started  = true;
-                                    LOG_WRN("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d saving=%zu in the background for_slot=%d n_add=%d free=%u\n",
+                                    LOG_TRC("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d saving=%zu in the background for_slot=%d n_add=%d free=%u\n",
                                             ggml_time_us(), s->id, n_was, slot.id, n_add, llama_kv_n_free(ctx_tgt));
                                     continue;
                                 }
                                 if (saved) {
                                     prompt_cache->update();
                                 } else if (k >= n_shorter) {
-                                    LOG_WRN("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d kept=%zu for_slot=%d: the prompt cache did not take it\n",
+                                    LOG_TRC("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d kept=%zu for_slot=%d: the prompt cache did not take it\n",
                                             ggml_time_us(), s->id, n_was, slot.id);
                                     continue;
                                 }
@@ -6373,14 +6913,14 @@ private:
                                 if ((uint64_t) n_add > room && llama_kv_compact_seq(ctx_tgt, slot.id, (uint32_t) n_add)) {
                                     room = llama_kv_room(ctx_tgt, slot.id);
                                 }
-                                LOG_WRN("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d cleared=%zu%s for_slot=%d n_add=%d room=%u free=%u\n",
+                                LOG_TRC("[scheduler] kv_evict_idle: t_us=%" PRId64 " slot=%d cleared=%zu%s for_slot=%d n_add=%d room=%u free=%u\n",
                                         ggml_time_us(), s->id, n_was, saved ? " (saved)" : "", slot.id, n_add, room, llama_kv_n_free(ctx_tgt));
                             }
                             // [TAG_CACHE_BG_SAVE] still short while conversations are being saved: the prompt waits for their cells
                             // (polled at every round's start) and the other slots go on; it is not refused meanwhile
                             if (pending > 0 && ((uint64_t) n_add > room || admit_short())) {
                                 if (started) {
-                                    LOG_WRN("[scheduler] kv_evict_wait: t_us=%" PRId64 " slot=%d n_add=%d free=%u pending=%" PRId64 "\n",
+                                    LOG_TRC("[scheduler] kv_evict_wait: t_us=%" PRId64 " slot=%d n_add=%d free=%u pending=%" PRId64 "\n",
                                             ggml_time_us(), slot.id, n_add, llama_kv_n_free(ctx_tgt), pending);
                                 }
                                 return;
@@ -6398,7 +6938,7 @@ private:
                         if (kv_admit && n_add > 0 && n_free != UINT32_MAX) {
                             const int64_t need = admit_need();
                             if ((int64_t) n_free < need) {
-                                LOG_WRN("[scheduler] kv_admit_refused: t_us=%" PRId64 " slot=%d id_task=%d n_add=%d need=%" PRId64 " free=%u\n",
+                                LOG_TRC("[scheduler] kv_admit_refused: t_us=%" PRId64 " slot=%d id_task=%d n_add=%d need=%" PRId64 " free=%u\n",
                                         ggml_time_us(), slot.id, slot.task->id, n_add, need, n_free);
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size: %d new tokens do not fit "
@@ -6496,6 +7036,12 @@ private:
                     const int32_t n_fill_slot = to_job && !generating.empty() ? std::min<int32_t>(n_fill, tu_gen_job_rows_for(slot)) : n_fill;
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && pb.size() < n_fill_slot) {
+                        // [TAG_SLOT_AUTO] break here: a state of the prompt's head is taken at this exact position
+                        if (slot.auto_stop_at > 0 && slot.prompt.n_tokens() == slot.auto_stop_at) {
+                            slot.auto_stop_at = -1;
+                            break;
+                        }
+
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -6630,9 +7176,12 @@ private:
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
 
+                    // [TAG_SLOT_AUTO] the permanent head's state, taken where the learning put it
+                    slot_auto_offer(slot, n_tokens_start, n_tokens_cur);
+
                     if (n_tokens_cur > 0) {
                         slot.tu_last_read_seq = ++tu_read_seq;
-                        LOG_WRN("[scheduler] pre_decode_prompt: t_us=%" PRId64 " slot=%d id_task=%d target=%s to_job=%d tu_fill=%d fill_only=%d gen_slots=%zu added=%d prompt_pos=%d/%d batch_size=%d batch_tu_size=%d pos_min=%d pos_max=%d\n",
+                        LOG_TRC("[scheduler] pre_decode_prompt: t_us=%" PRId64 " slot=%d id_task=%d target=%s to_job=%d tu_fill=%d fill_only=%d gen_slots=%zu added=%d prompt_pos=%d/%d batch_size=%d batch_tu_size=%d pos_min=%d pos_max=%d\n",
                                 ggml_time_us(), slot.id, slot.task->id, to_job ? "batch_tu" : "batch",
                                 (int) to_job, (int) tu_fill, (int) fill_only, generating.size(),
                                 (int) n_tokens_cur, slot.prompt.n_tokens(), slot.task->n_tokens(),
@@ -6667,7 +7216,7 @@ private:
                 dec_step_count++;
             }
             if (has_prompt || dec_step_count <= 3 || (dec_step_count % 10 == 0)) {
-                LOG_WRN("[scheduler] pre_decode_summary: t_us=%" PRId64 " gen_slots=%zu tu_engaged=%d tu_job_active=%d tu_pick=%d tu_fill=%d fill_only=%d batch_size=%d s0_dec=%d s0_p=%d s1_dec=%d s1_p=%d batch_tu_size=%d dec_step=%d\n",
+                LOG_TRC("[scheduler] pre_decode_summary: t_us=%" PRId64 " gen_slots=%zu tu_engaged=%d tu_job_active=%d tu_pick=%d tu_fill=%d fill_only=%d batch_size=%d s0_dec=%d s0_p=%d s1_dec=%d s1_p=%d batch_tu_size=%d dec_step=%d\n",
                         ggml_time_us(), generating.size(), (int) tu_engaged, (int) tu_job.active,
                         tu_pick ? tu_pick->id : -1, (int) tu_fill, (int) fill_only,
                         batch.size(), s0_dec, s0_p, s1_dec, s1_p, batch_tu.size(), dec_step_count);
@@ -6918,7 +7467,7 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
-                LOG_WRN("[scheduler] prompt_done: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d prompt_ms=%.2f first_tok=%d\n",
+                LOG_TRC("[scheduler] prompt_done: t_us=%" PRId64 " id_task=%d slot=%d n_prompt=%d n_cached=%d prompt_ms=%.2f first_tok=%d\n",
                         t_now, slot.task ? slot.task->id : -1, slot.id,
                         slot.task ? slot.task->n_tokens() : 0, (int) slot.stats.n_prompt_cached,
                         (double) slot.stats.t_prompt_ms(), (int) id);

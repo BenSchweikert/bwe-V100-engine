@@ -710,6 +710,13 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    // [TAG_SLOT_AUTO] the permanent prefix snapshot in slot_save_path: a prompt prefix that repeats across sessions (a
+    // client's system prompt and tool definitions) is read once, kept in the file and in every slot's KV, and restored at
+    // every startup, so a request that starts with it prefills only its own tail
+    std::string slot_auto_name;             // the snapshot's file name in slot_save_path, empty: disabled
+    bool        slot_auto_restore = true;   // load the snapshot into every slot at startup
+    bool        slot_auto_save    = true;   // learn the shared prefix from the finished prompts
+    int32_t     slot_auto_min_prefix = 512; // the shortest prefix in tokens the learning keeps
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;

@@ -3763,7 +3763,7 @@ void llama_context::job_end() {
         if (tu_inj_decode()) {
             outside = format("; of the rounds, %lld with no job active (since the previous job's line, LLAMA_TU_INJ_DECODE)", (long long) tu_peer.n_outside);
         }
-        LLAMA_LOG_WARN("TU peer rounds: %lld, graphs reused %lld, rebuilt %lld, host ms to allocation mean %.3f max %.3f, to inputs mean %.3f max %.3f; second scheduler compute buffers:%s%s\n",
+        LLAMA_LOG_INFO("TU peer rounds: %lld, graphs reused %lld, rebuilt %lld, host ms to allocation mean %.3f max %.3f, to inputs mean %.3f max %.3f; second scheduler compute buffers:%s%s\n",
                 (long long) tu_peer.n, (long long) tu_peer.n_reused, (long long) tu_peer.n_rebuilt,
                 tu_peer.t_alloc_sum_us/1000.0/tu_peer.n, tu_peer.t_alloc_max_us/1000.0,
                 tu_peer.t_inputs_sum_us/1000.0/tu_peer.n, tu_peer.t_inputs_max_us/1000.0, bufs.c_str(), outside.c_str());

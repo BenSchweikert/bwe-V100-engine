@@ -3612,6 +3612,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--slot-auto-name"}, "NAME",
+        "keep the permanent prompt-prefix states NAME in --slot-save-path: the head of a prompt (before its first user "
+        "turn) is captured where it repeats, and a prompt that begins with one of those states prefills only its own tail "
+        "(default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_validate_filename(value)) {
+                throw std::invalid_argument("invalid snapshot file name: " + value);
+            }
+            params.slot_auto_name = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-auto-restore"},
+        {"--no-slot-auto-restore"},
+        string_format("load the --slot-auto-name states into the slots at startup (default: %s)",
+                params.slot_auto_restore ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.slot_auto_restore = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-auto-save"},
+        {"--no-slot-auto-save"},
+        string_format("capture the prompt head where it repeats: the grid once, then the divergence of each new prompt "
+                "(default: %s)",
+                params.slot_auto_save ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.slot_auto_save = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-auto-min-prefix"}, "N",
+        string_format("the shortest head in tokens worth capturing (default: %d)",
+                params.slot_auto_min_prefix),
+        [](common_params & params, int value) {
+            params.slot_auto_min_prefix = std::max(1, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {
