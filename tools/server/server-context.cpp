@@ -6027,10 +6027,19 @@ private:
             }
             completed.vtail_rows = cost.vtail_rows;
         }
+        // the fill region this report describes is bounded by the prefix it is given: a call that reports "nothing
+        // filled" passes a prefix of 0, and the slot's own fill start may still point past that (it is set from a
+        // cache hit whose prompt bookkeeping had been cleared, `cache_idle_slots` with kv_unified does that)
+        const int32_t filled_end   = std::min(prefix, slot.prompt.n_filled);
+        const int32_t filled_begin = std::min(slot.prompt.ridgefill_fill_start, filled_end);
+        if (slot.prompt.ridgefill_fill_start > filled_end) {
+            SLT_WRN(slot, "RidgeFill: the fill start %d is past the reported prefix %d, reporting [0, %d)\n",
+                    slot.prompt.ridgefill_fill_start, prefix, filled_end);
+        }
         slot.stats.ridgefill = common_ridgefill_get_report(model_tgt, llama_init->ridgefill(), selection,
                 slot.task->tokens.get_tokens().data(), slot.task->n_tokens(), prefix, rows,
                 tparams.ridgefill ? tparams.ridgefill_mode : "off", window_begin, window_end,
-                slot.prompt.ridgefill_fill_start, std::min(prefix, slot.prompt.n_filled), extra_work ? &completed : nullptr, slot.ridgefill_sweep ? &slot.ridgefill_sweep->get_lexical() : nullptr);
+                filled_begin, filled_end, extra_work ? &completed : nullptr, slot.ridgefill_sweep ? &slot.ridgefill_sweep->get_lexical() : nullptr);
     }
 
     bool ridgefill_sweep_prompt(server_slot & slot, int32_t & budget, int32_t capacity) {
@@ -6966,6 +6975,8 @@ private:
                             slot.prompt.ridgefill_fill_start = p_fill > n_past && retained_start == retained_end ? n_past : retained_start;
                             // every cached cell is covered, whether projected before or computed exactly
                             slot.prompt.n_filled = std::max(n_past, p_fill);
+                            // invariant: the fill start never points past the filled range
+                            slot.prompt.ridgefill_fill_start = std::min(slot.prompt.ridgefill_fill_start, slot.prompt.n_filled);
                             slot.stats.n_prompt_filled = std::max(0, p_fill - n_past);
                             slot.prompt.ridgefill_mode = mode;
                             slot.prompt.ridgefill_vtail_rows = vtail_rows;
