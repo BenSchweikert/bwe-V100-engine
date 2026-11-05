@@ -321,6 +321,10 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             // RidgeFill: a filled ubatch writes the late layers' caches from h_S and has no output head
             auto * rows = build_inp_ridgefill(inp->get_attn());
             if (stream >= 0 && rows && rows->pos) { ggml_build_forward_expand(gf, rows->pos); }
+            // [TAG_RIDGEFILL_BG] a filled ubatch stops here, so this is the last place h_S exists: keep it reachable as
+            // the layer's input, which set_outputs turns into a graph output when the caller asked for that layer
+            // (the background exactify spools it instead of recomputing the lower layers)
+            res->t_layer_inp[il] = inpL;
             build_ridgefill_late(*this, model, inpL, rows, inp_pos, inp->get_attn(), inp->get_recr(),
                     (llm_ridgefill_fill) ridgefill_params.fill, rf_part);
             if (inp_pos) { ggml_build_forward_expand(gf, inp_pos); }

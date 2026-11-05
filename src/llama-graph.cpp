@@ -1514,17 +1514,22 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     // [TAG_TU_FEAT] a prompt job's group copies its layers' inputs to the job's buffers instead (tu_feat)
     // [TAG_RS_REPLAY] a replay graph has no layer inputs
-    // a RidgeFill fill graph returns at the split and a sweep part (LOWER, LATE, S1) starts at or after the split, so
-    // they do not build the layer inputs of every layer (the draft reads the layer inputs of the stock graphs only)
-    const bool rf_no_layer_inp = params.ridgefill.rf != nullptr &&
+    // [TAG_RIDGEFILL_BG] a RidgeFill fill graph returns at the split and a sweep part (LOWER, LATE, S1) starts at or
+    // after the split, so they build only some of the layer inputs: those they do build become outputs when asked for
+    // (a fill graph keeps the split itself, so h_S can be spooled for the background exactify), the rest are skipped
+    const bool rf_partial_layer_inp = params.ridgefill.rf != nullptr &&
             (params.ridgefill.fill != 0 || params.ridgefill.part != LLM_RIDGEFILL_PART_FULL);
-    if (params.tu_mode == LLM_GRAPH_TU_NONE && params.gtype != LLM_GRAPH_TYPE_RS_REPLAY && !rf_no_layer_inp) {
+    if (params.tu_mode == LLM_GRAPH_TU_NONE && params.gtype != LLM_GRAPH_TYPE_RS_REPLAY) {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
-            if (embeddings_layer_inp[il]) {
-                GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
-                ggml_set_output(t_layer_inp[il]);
+            if (!embeddings_layer_inp[il]) {
+                continue;
             }
+            if (t_layer_inp[il] == nullptr) {
+                GGML_ASSERT(rf_partial_layer_inp && "layer input tensor is null");
+                continue;
+            }
+            ggml_set_output(t_layer_inp[il]);
         }
     }
     for (auto * tensor : t_sampled) {
