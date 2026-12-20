@@ -187,7 +187,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -224,6 +224,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
             if (verify_gqa8 && verify_mma_min >= 0 && use_gqa_opt && gqa_ratio <= 8 && gqa_ratio > 2 && Q->ne[1] <= 8 && K->ne[1] >= verify_mma_min &&
                     (K->type == GGML_TYPE_BF16 || K->type == GGML_TYPE_F16) && K->type == V->type) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst);
+                return;
+            }
+        }
+
+        if constexpr (DKQ == 128 && DV == 128) {
+            // Muse-Glimmer: 16 query heads per KV head, prompt width: pack all 16 heads (ncols = 8*16 = 128)
+            // into one block so each KV head is read once per 8 tokens (LLAMA_FATTN_GQA16=0 restores ncols2=8)
+            static const bool gqa16 = [] { const char * e = getenv("LLAMA_FATTN_GQA16"); return !e || atoi(e) != 0; }();
+            if (gqa16 && use_gqa_opt && gqa_ratio % 16 == 0 && Q->ne[1] > 8 &&
+                    (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_BF16) && K->type == V->type) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8, 16>(ctx, dst);
                 return;
             }
         }
@@ -668,7 +679,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    if (mask && mask->ne[2] != 1) {
+    if (mask && mask->ne[2] != 1 && mask->ne[2] != Q->ne[2]) {
         return BEST_FATTN_KERNEL_NONE;
     }
 

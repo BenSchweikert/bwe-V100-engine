@@ -1,8 +1,10 @@
 #include "arg.h"
 #include "common.h"
+#include "json.h"
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: RidgeFill
 
 #include <algorithm>
 #include <array>
@@ -441,7 +443,35 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
     return {tokens, std::exp(nll / count), logit_history, prob_history};
 }
 
-static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx) {
+// RidgeFill: fill at most the first half of each chunk, the scored second half stays exact
+static void ridgefill_set_chunks(llama_context * ctx, const common_params & params, const llama_ridgefill * rf,
+        int n_ctx, int n_seq, const llama_token * tokens, bool add_bos) {
+    if (!rf) { return; }
+    const int p_end = std::min(common_ridgefill_p_end(params, n_ctx), n_ctx/2);
+    if (p_end > 0) {
+        LOG_INF("%s: RidgeFill fills positions [0, %d) of each chunk, exact tail = %d tokens\n", __func__, p_end, n_ctx - p_end);
+    }
+    for (int seq = 0; seq < n_seq; ++seq) {
+        std::vector<llama_token> prefix(tokens + seq*n_ctx, tokens + seq*n_ctx + p_end);
+        if (p_end > 0 && add_bos) { prefix[0] = llama_vocab_bos(llama_model_get_vocab(llama_get_model(ctx))); }
+        std::vector<llama_pos> rows;
+        if (p_end > 0) {
+            llama_ridgefill_seq_set(ctx, seq, p_end);
+            if (params.ridgefill_mode == "quality") {
+                rows = common_ridgefill_rows(params, rf, prefix.data(), p_end);
+                if (llama_ridgefill_seq_set_rows(ctx, seq, rows.data(), rows.size()) < 0) {
+                    throw std::runtime_error("RidgeFill: --ridgefill-mode quality exact rows were refused");
+                }
+                LOG_INF("RidgeFill: mode quality selected %zu exact rows of %d prefix tokens (seq %d)\n", rows.size(), p_end, seq);
+            }
+        }
+        const auto report = common_ridgefill_get_report(llama_get_model(ctx), rf, params, prefix.data(),
+                n_ctx, p_end, rows, params.ridgefill_mode);
+        LOG_INF("RidgeFill: report %s\n", report.to_json().dump().c_str());
+    }
+}
+
+static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx, const llama_ridgefill * rf) {
     if (params.ppl_stride > 0) {
         return perplexity_v2(ctx, params);
     }
@@ -551,6 +581,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
         // clear the KV cache
         llama_memory_clear(llama_get_memory(ctx), true);
+        ridgefill_set_chunks(ctx, params, rf, n_ctx, n_seq_batch, tokens.data() + start, add_bos);
 
         for (int j = 0; j < num_batches; ++j) {
             const int batch_start = start + j * n_batch;
@@ -588,6 +619,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
             if (llama_decode(ctx, batch)) {
                 LOG_INF("%s : failed to decode\n", __func__);
+                if (!params.ridgefill_path.empty()) { throw std::runtime_error("RidgeFill: perplexity decode was refused"); }
                 return {tokens, -1, logit_history, prob_history};
             }
 
@@ -1692,7 +1724,7 @@ static void multiple_choice_score(llama_context * ctx, const common_params & par
     LOG_INF("\n");
 }
 
-static void kl_divergence(llama_context * ctx, const common_params & params) {
+static void kl_divergence(llama_context * ctx, const common_params & params, const llama_ridgefill * rf) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -1801,6 +1833,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
         // clear the KV cache
         llama_memory_clear(llama_get_memory(ctx), true);
+        ridgefill_set_chunks(ctx, params, rf, n_ctx, n_seq_batch, tokens.data() + start, add_bos);
 
         for (int j = 0; j < num_batches; ++j) {
             const int batch_start = start + j * n_batch;
@@ -2021,10 +2054,23 @@ int llama_perplexity(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_PERPLEXITY)) {
         return 1;
     }
+    if (params.ridgefill_mode != "off" && (params.ridgefill_s1_window > 0 || params.ridgefill_vtail)) {
+        LOG_ERR("%s: S1/vtail requires the server/scorer two-sweep flow; unavailable in llama-perplexity\n", __func__);
+        return 1;
+    }
+    if (params.ridgefill_mode == "quality+qattn") {
+        LOG_ERR("%s: --ridgefill-mode quality+qattn requires the server's question-attention sweep\n", __func__);
+        return 1;
+    }
 
     const int32_t n_ctx = params.n_ctx;
     if (n_ctx <= 0) {
         LOG_ERR("%s: perplexity tool requires '--ctx-size' > 0\n", __func__);
+        return 1;
+    }
+
+    if (!params.ridgefill_path.empty() && (params.hellaswag || params.winogrande || params.multiple_choice || params.ppl_stride > 0)) {
+        LOG_ERR("%s: RidgeFill supports the perplexity and KL divergence modes only\n", __func__);
         return 1;
     }
 
@@ -2036,6 +2082,10 @@ int llama_perplexity(int argc, char ** argv) {
     }
     params.n_ctx = params.n_parallel * n_ctx;
     params.n_batch = std::min(params.n_batch, params.n_ctx);
+    if (!params.ridgefill_path.empty() && params.ridgefill_mode == "quality" && params.n_parallel > 1 && !params.kv_unified) {
+        LOG_ERR("%s", "RidgeFill: quality with parallel sequences requires --kv-unified (-kvu)\n");
+        return 1;
+    }
 
     if (params.ppl_stride > 0) {
         LOG_INF("Will perform strided perplexity calculation -> adjusting context size from %d to %d\n",
@@ -2076,16 +2126,24 @@ int llama_perplexity(int argc, char ** argv) {
     }
 
     struct results_perplexity results;
-    if (params.hellaswag) {
-        hellaswag_score(ctx, params);
-    } else if (params.winogrande) {
-        winogrande_score(ctx, params);
-    } else if (params.multiple_choice) {
-        multiple_choice_score(ctx, params);
-    } else if (params.kl_divergence) {
-        kl_divergence(ctx, params);
-    } else {
-        results = perplexity(ctx, params, n_ctx);
+    try {
+        if (params.hellaswag) {
+            hellaswag_score(ctx, params);
+        } else if (params.winogrande) {
+            winogrande_score(ctx, params);
+        } else if (params.multiple_choice) {
+            multiple_choice_score(ctx, params);
+        } else if (params.kl_divergence) {
+            kl_divergence(ctx, params, llama_init->ridgefill());
+        } else {
+            results = perplexity(ctx, params, n_ctx, llama_init->ridgefill());
+            if (!params.ridgefill_path.empty() && (!std::isfinite(results.ppl_value) || results.ppl_value <= 0)) {
+                throw std::runtime_error("RidgeFill: perplexity produced no finite positive score");
+            }
+        }
+    } catch (const std::exception & error) {
+        LOG_ERR("%s\n", error.what());
+        return 1;
     }
 
     LOG("\n");

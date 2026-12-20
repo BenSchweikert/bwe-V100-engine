@@ -1,4 +1,6 @@
 #include "llama-context.h"
+#include "llama-ridgefill.h"
+#include "llama-memory-hybrid.h"
 
 #include "ggml.h"
 #include "ggml-rtimer.h"
@@ -341,7 +343,7 @@ llama_context::llama_context(
     cparams.warmup                  = false;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
-    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -1005,6 +1007,13 @@ void llama_context::sched_reserve() {
 
         n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
         n_nodes_pp  = ggml_graph_n_nodes(gf);
+
+        if (ridgefill && llama_ridgefill_debug().graph_check) {
+            // test aid: the stock graph's figures, the baseline of the RidgeFill graphs' (ridgefill_reserve_graphs)
+            const size_t * pk = ridgefill_check_peaks; // taken in graph_reserve, before the split
+            LLAMA_LOG_INFO("%s: RidgeFill graph check stock: live tensors in graph order %.2f MiB, in any dependency order %.2f MiB, "
+                    "input views %.2f MiB\n", __func__, pk[0] / (1024.0*1024.0), pk[1] / (1024.0*1024.0), pk[2] / (1024.0*1024.0));
+        }
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -1016,6 +1025,11 @@ void llama_context::sched_reserve() {
 
         n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
         n_nodes_tg  = ggml_graph_n_nodes(gf);
+    }
+
+    // the RidgeFill graphs (a projector is attached): part of the worst case, so a request never re-allocates
+    if (ridgefill && !model.hparams.no_alloc) {
+        ridgefill_reserve_graphs(n_tokens, n_outputs_pp, mctx.get());
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -1083,7 +1097,10 @@ void llama_context::synchronize() {
         return;
     }
 
+    const bool rf_profile = ridgefill && ridgefill->profiling;
+    const int64_t rf_begin = rf_profile ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
+    if (rf_profile) { llama_ridgefill_profile(ridgefill, "synchronize", ridgefill_part[0].stream_layer, -1, rf_begin, ggml_time_us()); }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1699,12 +1716,12 @@ bool llama_context::copy_layer_inp_dev(uint32_t slot, const ggml_tensor * dst, s
     return true;
 }
 
-void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
-    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input source) {
+    LLAMA_LOG_DEBUG("%s: lid = %u, source = %d\n", __func__, lid, (int) source);
 
     GGML_ASSERT(lid <= model.hparams.n_layer());
 
-    cparams.embeddings_layer_inp[lid] = enable;
+    cparams.embeddings_layer_inp[lid] = source;
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
@@ -1889,7 +1906,748 @@ static bool prompt_src_wait() {
     return v;
 }
 
+int32_t llama_context::set_ridgefill(const llama_ridgefill * rf) {
+    if (ridgefill_stream) { synchronize(); }
+    ridgefill_stream.reset();
+    ridgefill = rf;
+    ridgefill_alpha = rf && !rf->streamed ? rf->alpha_default : 0.0f;
+
+    if (!rf) {
+        sched_need_reserve = true; // detached: the stock graphs at the next decode
+        return 0;
+    }
+
+    // reserve now (not at the first decode): the RidgeFill graphs are part of the worst case, and too little memory
+    // must fail here, at load, rather than in a request
+    sched_need_reserve = true;
+    try {
+        if (rf->streamed) { ridgefill_stream = std::make_unique<llama_ridgefill_stream>(model, *rf); }
+        sched_reserve();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: RidgeFill refused: the compute buffers of the RidgeFill graphs (fill, sweep parts, S1 probe, "
+                "vtail) cannot be reserved: %s\n", __func__, err.what());
+        ridgefill = nullptr;
+        ridgefill_stream.reset();
+        ridgefill_alpha = 0.0f;
+        sched_need_reserve = true;
+        try {
+            sched_reserve();
+        } catch (const std::exception & err2) {
+            LLAMA_LOG_ERROR("%s: the stock graphs cannot be reserved again either: %s\n", __func__, err2.what());
+        }
+        return -1;
+    }
+    return 0;
+}
+
+void llama_context::ridgefill_reserve_graphs(uint32_t n_tokens, uint32_t n_outputs, const llama_memory_context_i * mctx) {
+    std::unique_ptr<llama_memory_hybrid_context> single_stream;
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        if (hybrid->get_mem_attn()->get_n_stream() > 1) {
+            // Every sweep graph has one sequence, including with separate KV streams.
+            single_stream.reset(new llama_memory_hybrid_context(hybrid, true));
+            mctx = single_stream.get();
+        }
+    }
+    // the RidgeFill graphs a decode may build, at their worst case (all rows exact, the whole ubatch calibrating vtail);
+    // graph shapes depend on counts, not on the rows or positions, so stand-in state is enough
+    std::vector<llm_graph_params_ridgefill> variants;
+    llm_graph_params_ridgefill base;
+    base.rf    = ridgefill;
+    base.p_end = ridgefill_p_end.data();
+
+    auto fill = [&](llm_graph_params_ridgefill v) {
+        v.fill = LLM_RIDGEFILL_FILL_BULK;
+        variants.push_back(v);
+        if (ridgefill->n_gdn_late > 0) {
+            auto c = v;
+            c.correct = true;
+            c.alpha   = 1.0f;
+            variants.push_back(c);
+        }
+        v.fill     = LLM_RIDGEFILL_FILL_MASKED;
+        v.n_rows   = n_tokens;
+        v.rows_seq = ridgefill_rows.data();
+        variants.push_back(v);
+        if (v.part == LLM_RIDGEFILL_PART_LATE && ridgefill->trim_kv) {
+            v.reuse_kv = ridgefill->trim_kv;
+            variants.push_back(v);
+        }
+    };
+    fill(base);
+
+    if (model.arch == LLM_ARCH_QWEN35 && dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        if (!ridgefill_reserve_buf) {
+            ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+            ridgefill_reserve_ctx.reset(ggml_init(ip));
+            ggml_tensor * h = ggml_new_tensor_2d(ridgefill_reserve_ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, 1);
+            ridgefill_reserve_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ridgefill_reserve_ctx.get(),
+                    model.select_buft(ridgefill->split)));
+            if (!ridgefill_reserve_buf) {
+                throw std::runtime_error("cannot allocate the stand-in sweep buffer");
+            }
+            ridgefill_reserve_state.h_buf = h;
+        }
+        auto part = base;
+        if (ridgefill_stream) {
+            ridgefill_reserve_state.stream_carry = ridgefill_reserve_state.h_buf;
+            ridgefill_reserve_state.stream_rows = &ridgefill_rows[0];
+        }
+        part.part_state = &ridgefill_reserve_state;
+
+        part.part = LLM_RIDGEFILL_PART_LOWER;
+        variants.push_back(part);
+
+        part.part = LLM_RIDGEFILL_PART_LATE;
+        fill(part);
+        variants.push_back(part); // the exact tail
+        auto vt = part;
+        vt.vtail_rows = n_tokens;
+        vt.rows_vtail = &ridgefill_rows[0];
+        variants.push_back(vt);
+
+        auto s1 = part;
+        s1.part         = LLM_RIDGEFILL_PART_S1_FILL;
+        s1.fill         = LLM_RIDGEFILL_FILL_BULK;
+        s1.s1_attn_only = true;
+        variants.push_back(s1);
+
+        s1 = part;
+        s1.part     = LLM_RIDGEFILL_PART_S1_PROBE;
+        s1.s1_probe = true;
+        variants.push_back(s1);
+
+    }
+
+    static const char * part_names[] = { "full", "lower", "late", "s1_fill", "s1_probe" };
+    if (ridgefill_stream) {
+        std::vector<llm_graph_params_ridgefill> streamed;
+        for (const auto & v : variants) {
+            if (v.correct) { continue; } // streamed quality uses alpha zero
+            if (v.part == LLM_RIDGEFILL_PART_FULL) { continue; }
+            if (v.part == LLM_RIDGEFILL_PART_LOWER || v.part == LLM_RIDGEFILL_PART_S1_PROBE ||
+                    (v.part == LLM_RIDGEFILL_PART_LATE && v.fill == 0 && v.vtail_rows == 0)) {
+                streamed.push_back(v);
+                continue;
+            }
+            for (uint32_t il = ridgefill->split; il < model.hparams.n_layer(); ++il) {
+                if (v.s1_attn_only && model.hparams.is_recr(il)) { continue; }
+                auto layer = v;
+                layer.stream_layer = il;
+                layer.stream_w = ridgefill_stream->reserve_weight(il);
+                layer.stream_b = ridgefill_stream->reserve_bias(il);
+                if (model.hparams.is_recr(il)) { layer.vtail_rows = 0; }
+                streamed.push_back(layer);
+            }
+        }
+        variants = std::move(streamed);
+    }
+    std::vector<size_t> sizes(backend_ptrs.size());
+    for (const auto & v : variants) {
+        ridgefill_reserve_params = &v;
+        // this graph's own size per backend (logged), then the reserve (the buffers grow to the largest graph)
+        std::fill(sizes.begin(), sizes.end(), 0);
+        ggml_cgraph * gm = graph_reserve(n_tokens, 1, n_outputs, mctx, true, sizes.data());
+        const std::string name = std::string(part_names[std::min<int>(v.part, 4)]) +
+                (v.fill == LLM_RIDGEFILL_FILL_BULK ? " bulk" : v.fill == LLM_RIDGEFILL_FILL_MASKED ? " masked" : "") +
+                (v.correct ? " corrected" : "") + (v.vtail_rows > 0 ? " vtail" : "");
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (sizes[i] > 1) {
+                LLAMA_LOG_INFO("%s: RidgeFill graph %s: %10s compute buffer %8.2f MiB\n", __func__, name.c_str(),
+                        ggml_backend_buft_name(backend_buft[i]), sizes[i] / (1024.0*1024.0));
+            }
+        }
+        if (gm && llama_ridgefill_debug().graph_check) {
+            // test aid: the memory a backend that reorders independent nodes could need for this graph
+            const size_t * pk = ridgefill_check_peaks; // taken in graph_reserve, before the split
+            LLAMA_LOG_INFO("%s: RidgeFill graph check %s: live tensors in graph order %.2f MiB, in any dependency order %.2f MiB, "
+                    "input views %.2f MiB\n", __func__, name.c_str(), pk[0] / (1024.0*1024.0), pk[1] / (1024.0*1024.0),
+                    pk[2] / (1024.0*1024.0));
+        }
+        ggml_cgraph * gf = graph_reserve(n_tokens, 1, n_outputs, mctx);
+        ridgefill_reserve_params = nullptr;
+        if (!gf) {
+            throw std::runtime_error(format("failed to allocate the compute buffers of the RidgeFill graph (part %d, fill %d, "
+                    "s1 probe %d, vtail %d)", (int) v.part, v.fill, (int) v.s1_probe, v.vtail_rows));
+        }
+    }
+    LLAMA_LOG_INFO("%s: RidgeFill: reserved %zu RidgeFill graphs\n", __func__, variants.size());
+}
+
+void llama_context::ridgefill_seq_set(llama_seq_id seq_id, llama_pos p_end) {
+    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+        return;
+    }
+
+    ridgefill_p_end[seq_id] = p_end;
+    ridgefill_rows[seq_id].clear();
+
+    // per prompt, as the rows: no S1 mass yet, vtail off until set again (a request's vtail never leaks into the next)
+    ridgefill_s1_mass[seq_id].clear();
+    ridgefill_s1_mass_ok[seq_id] = false;
+    ridgefill_vtail[seq_id] = ridgefill_vtail_state();
+}
+
+int32_t llama_context::ridgefill_set_alpha(float alpha) {
+    if (ridgefill_stream && alpha != 0.0f) {
+        LLAMA_LOG_ERROR("%s: streamed projector requires alpha zero\n", __func__);
+        return -1;
+    }
+    if (!(alpha >= 0.0f && alpha <= 1.0f)) {
+        LLAMA_LOG_ERROR("%s: RidgeFill alpha %g is outside [0, 1]\n", __func__, alpha);
+        return -1;
+    }
+
+    ridgefill_alpha = alpha;
+
+    return 0;
+}
+
+int32_t llama_context::ridgefill_seq_set_rows(llama_seq_id seq_id, const llama_pos * rows, int32_t n) {
+    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || n < 0) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d or row count %d\n", __func__, seq_id, n);
+        return -1;
+    }
+
+    for (int32_t i = 0; i < n; ++i) {
+        if (rows[i] < 0 || rows[i] >= ridgefill_p_end[seq_id] || (i > 0 && rows[i] <= rows[i - 1])) {
+            LLAMA_LOG_ERROR("%s: exact rows must be sorted, unique and below the fill end %d (row %d = %d)\n",
+                    __func__, ridgefill_p_end[seq_id], i, rows[i]);
+            return -1;
+        }
+    }
+
+    ridgefill_rows[seq_id].assign(rows, rows + n);
+
+    return 0;
+}
+
+int32_t llama_context::ridgefill_seq_set_part(llama_seq_id seq_id, const llama_ridgefill_part_params * p) {
+    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+        return -1;
+    }
+
+    auto & ps = ridgefill_part[seq_id];
+
+    auto refuse = [&](const char * why) {
+        LLAMA_LOG_ERROR("%s: seq_id %d: RidgeFill sweep part refused: %s\n", __func__, seq_id, why);
+        return -1;
+    };
+
+    const bool seq_empty = memory->seq_pos_max(seq_id) < 0;
+
+    if (!p || p->part == LLAMA_RIDGEFILL_PART_FULL) {
+        if (ps.stream_layer >= 0 && !seq_empty) { return refuse("finish the streamed layers before FULL"); }
+        // back to the single pass only after a complete replay, or with the sequence cleared
+        if (ps.part != LLM_RIDGEFILL_PART_FULL && !seq_empty &&
+            (ps.part != LLM_RIDGEFILL_PART_LATE || ps.late_end != ps.lower_end)) {
+            return refuse("finish the LATE replay of every LOWER row, or clear the sequence, before FULL");
+        }
+        ps = llama_ridgefill_part_state();
+        ps.gen = ++ridgefill_part_gen;
+        return 0;
+    }
+
+    if (!ridgefill) {
+        return refuse("no projector attached to the context");
+    }
+    if (model.arch != LLM_ARCH_QWEN35 || !dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        return refuse("the two-sweep prefill is implemented for qwen35 (hybrid memory) only");
+    }
+    if (cparams.n_rs_seq != 0) {
+        return refuse("the replay is not tested with recurrent rollback snapshots (n_rs_seq > 0)");
+    }
+    if (loras && !loras->empty()) {
+        return refuse("LoRA adapters are not supported with RidgeFill");
+    }
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        if (cvec->tensor_for(il)) {
+            return refuse("control vectors are not supported with RidgeFill");
+        }
+    }
+    if (cparams.embeddings || !cparams.causal_attn) {
+        return refuse("embeddings / non-causal contexts are not supported");
+    }
+    if (p->part != LLAMA_RIDGEFILL_PART_LOWER && p->part != LLAMA_RIDGEFILL_PART_LATE &&
+        p->part != LLAMA_RIDGEFILL_PART_S1_FILL && p->part != LLAMA_RIDGEFILL_PART_S1_PROBE) {
+        return refuse("unknown part");
+    }
+
+    const int64_t n_embd = model.hparams.n_embd;
+    auto buf_ok = [&](const ggml_tensor * t, int64_t n_rows) {
+        return t && t->buffer && ggml_n_dims(t) <= 2 && t->ne[0] == n_embd && t->ne[1] >= n_rows && ggml_is_contiguous(t) &&
+               (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
+    };
+
+    if (!buf_ok(p->h_buf, 1)) {
+        return refuse("h_buf must be an allocated, contiguous [n_embd, n] tensor of type F32, F16 or BF16");
+    }
+    if (p->n_win_layers < 0 || (p->n_win_layers > 0 && (p->part != LLAMA_RIDGEFILL_PART_LOWER || !p->win_layers ||
+        !p->win_bufs || p->win_n <= 0 || p->win_begin < 0))) {
+        return refuse("window capture needs the LOWER part, layers, buffers, win_n > 0 and win_begin >= 0");
+    }
+
+    llama_ridgefill_part_state next;
+    next.part  = p->part == LLAMA_RIDGEFILL_PART_LOWER    ? LLM_RIDGEFILL_PART_LOWER    :
+                 p->part == LLAMA_RIDGEFILL_PART_LATE     ? LLM_RIDGEFILL_PART_LATE     :
+                 p->part == LLAMA_RIDGEFILL_PART_S1_FILL  ? LLM_RIDGEFILL_PART_S1_FILL  : LLM_RIDGEFILL_PART_S1_PROBE;
+    next.h_buf = p->h_buf;
+
+    // the first position of the attention cache (the hybrid memory's seq_pos_min is the recurrent cell's position)
+    const llama_pos attn_min = static_cast<llama_memory_hybrid *>(memory.get())->get_mem_attn()->seq_pos_min(seq_id);
+    const bool lower_done = ps.lower_end > 0 && ps.lower_end == memory->seq_pos_max(seq_id) + 1;
+    const llama_pos p_end = ridgefill_p_end[seq_id];
+
+    if (next.part == LLM_RIDGEFILL_PART_LOWER) {
+        if (ps.part != LLM_RIDGEFILL_PART_FULL || !seq_empty) {
+            return refuse("LOWER starts on an empty sequence in FULL mode");
+        }
+        ridgefill_s1_mass[seq_id].clear(); // a new prompt: no probe yet, no vtail scales applied
+        ridgefill_s1_mass_ok[seq_id] = false;
+        ridgefill_vtail[seq_id].scales.clear();
+    } else if (next.part == LLM_RIDGEFILL_PART_LATE) {
+        const bool after_lower = ps.part == LLM_RIDGEFILL_PART_LOWER;
+        const bool after_probe = ps.part == LLM_RIDGEFILL_PART_S1_PROBE && ps.late_end == ps.s1_end;
+        if (!(after_lower || after_probe) || ps.h_buf != p->h_buf || !lower_done) {
+            return refuse("LATE follows a LOWER pass over the whole prompt (or a complete S1 probe), with the same h_buf");
+        }
+        next.lower_end = ps.lower_end;
+        next.late_end  = attn_min;
+        next.prefix_kv_filled = after_probe;
+    } else if (next.part == LLM_RIDGEFILL_PART_S1_FILL) {
+        if (ps.part != LLM_RIDGEFILL_PART_LOWER || ps.h_buf != p->h_buf || !lower_done) {
+            return refuse("S1_FILL follows a LOWER pass over the whole prompt, with the same h_buf");
+        }
+        if (p_end <= 0 || p_end > ps.lower_end) {
+            return refuse("S1_FILL needs a fill end (llama_ridgefill_seq_set) inside the prompt");
+        }
+        next.lower_end = ps.lower_end;
+        next.late_end  = attn_min;
+    } else {
+        if (ps.part != LLM_RIDGEFILL_PART_S1_FILL || ps.late_end != p_end || ps.h_buf != p->h_buf) {
+            return refuse("S1_PROBE follows a complete S1_FILL of [0, p_end), with the same h_buf");
+        }
+        if (p->s1_begin < p_end) {
+            return refuse("the S1 window must lie in the exact tail (s1_begin >= p_end): blind selection or a window "
+                          "longer than the tail is not supported");
+        }
+        if (p->s1_end > ps.lower_end || p->s1_begin >= p->s1_end) {
+            return refuse("the S1 window must be a non-empty range of the prompt's LOWER rows");
+        }
+        next.lower_end = ps.lower_end;
+        next.late_end  = p->s1_begin;
+        next.s1_begin  = p->s1_begin;
+        next.s1_end    = p->s1_end;
+        ridgefill_s1_mass[seq_id].assign(p_end, 0.0);
+        ridgefill_s1_mass_ok[seq_id] = false;
+    }
+
+    for (int32_t k = 0; k < p->n_win_layers; ++k) {
+        const int32_t il = p->win_layers[k];
+        if (il < 0 || il >= ridgefill->split || std::find(next.win_layers.begin(), next.win_layers.end(), il) != next.win_layers.end()) {
+            return refuse("window layers must be distinct and below the split");
+        }
+        if (!buf_ok(p->win_bufs[k], p->win_n)) {
+            return refuse("window buffers must be allocated, contiguous [n_embd, >= win_n] tensors of type F32, F16 or BF16");
+        }
+        next.win_layers.push_back(il);
+        next.win_bufs.push_back(p->win_bufs[k]);
+    }
+    next.win_begin = p->n_win_layers > 0 ? p->win_begin : 0;
+    next.win_n     = p->n_win_layers > 0 ? p->win_n     : 0;
+    next.gen       = ++ridgefill_part_gen;
+
+    ps = std::move(next);
+
+    return 0;
+}
+
+void llama_context::ridgefill_seq_stream_layer(llama_seq_id seq, int32_t layer, ggml_tensor * carry, int32_t end) {
+    if (!ridgefill_stream || seq < 0 || seq >= LLAMA_MAX_SEQ) {
+        throw std::runtime_error("RidgeFill stream: unavailable context or sequence");
+    }
+    auto & ps = ridgefill_part[seq];
+    const bool fill = ps.part == LLM_RIDGEFILL_PART_S1_FILL;
+    if (!fill && ps.part != LLM_RIDGEFILL_PART_LATE) { throw std::runtime_error("RidgeFill stream: invalid replay part"); }
+    int32_t expected = ps.stream_layer < 0 ? ridgefill->split : ps.stream_layer + 1;
+    while (fill && expected < int32_t(model.hparams.n_layer()) && model.hparams.is_recr(expected)) { ++expected; }
+    if (ps.stream_layer >= 0 && ps.late_end != ps.stream_end) { throw std::runtime_error("RidgeFill stream: previous layer is incomplete"); }
+    if (layer < 0) {
+        if (expected != int32_t(model.hparams.n_layer())) { throw std::runtime_error("RidgeFill stream: finish every late layer before the tail"); }
+        synchronize();
+        ps.stream_layer = -1;
+        ps.stream_carry = nullptr;
+        ps.gen = ++ridgefill_part_gen;
+        return;
+    }
+    if (layer != expected || end < ridgefill_p_end[seq] || end > ps.lower_end ||
+            (fill && end != ridgefill_p_end[seq])) { throw std::runtime_error("RidgeFill stream: invalid layer order or row range"); }
+    if (!fill && (!carry || !carry->buffer || carry->type != GGML_TYPE_F32 || !ggml_is_contiguous(carry) ||
+            carry->ne[0] != model.hparams.n_embd || carry->ne[1] < int64_t(ridgefill_rows[seq].size()) + end - ridgefill_p_end[seq] ||
+            carry->ne[2] != 1 || carry->ne[3] != 1)) { throw std::runtime_error("RidgeFill stream: invalid compact F32 residual buffer"); }
+    synchronize();
+    ps.stream_layer = layer;
+    ps.stream_carry = carry;
+    ps.stream_rows = &ridgefill_rows[seq];
+    ps.stream_end = end;
+    ps.late_end = 0;
+    ps.gen = ++ridgefill_part_gen;
+}
+
+void llama_context::ridgefill_seq_replace_hidden(llama_seq_id seq, ggml_tensor * host) {
+    if (!ridgefill_stream || seq < 0 || seq >= LLAMA_MAX_SEQ) { throw std::runtime_error("RidgeFill compact: invalid sequence"); }
+    auto & ps = ridgefill_part[seq];
+    if (ps.part != LLM_RIDGEFILL_PART_LATE || ps.stream_layer >= 0 || ps.late_end != 0 || !host || !host->buffer ||
+            !ggml_backend_buffer_is_host(host->buffer) || !ps.h_buf || !ggml_are_same_shape(host, ps.h_buf) ||
+            host->type != ps.h_buf->type || !ggml_is_contiguous(host)) {
+        throw std::runtime_error("RidgeFill compact: replace hidden storage before the late replay with an equal host buffer");
+    }
+    synchronize();
+    gf_res_prev_active = nullptr;
+    ps.h_buf = host;
+    ps.gen = ++ridgefill_part_gen;
+}
+
+void llama_context::ridgefill_seq_compact_hidden(llama_seq_id seq, ggml_tensor * compact, ggml_tensor * tail, int32_t keep_end,
+        const std::vector<int32_t> * indices) {
+    if (!ridgefill_stream || seq < 0 || seq >= LLAMA_MAX_SEQ) { throw std::runtime_error("RidgeFill compact: invalid sequence"); }
+    auto & ps = ridgefill_part[seq];
+    auto valid = [&](ggml_tensor * t) { return t && t->buffer && ggml_is_contiguous(t) && t->type == ps.h_buf->type &&
+            t->ne[0] == ps.h_buf->ne[0] && t->ne[1] > 0 && t->ne[2] == 1 && t->ne[3] == 1; };
+    if (ps.part != LLM_RIDGEFILL_PART_LATE || ps.stream_layer >= 0 || ps.late_end != 0 || !ps.h_buf ||
+            !valid(compact) || !valid(tail) || !indices || indices->size() != size_t(ps.lower_end) ||
+            keep_end < ridgefill_p_end[seq] || keep_end > ps.lower_end) {
+        throw std::runtime_error("RidgeFill compact: invalid hidden row map or staging buffers");
+    }
+    for (int32_t pos = 0; pos < keep_end; ++pos) {
+        if ((*indices)[pos] < 0 || (*indices)[pos] >= compact->ne[1]) { throw std::runtime_error("RidgeFill compact: row index outside storage"); }
+    }
+    ps.h_compact = compact; ps.h_tail = tail; ps.h_keep_end = keep_end; ps.h_indices = indices;
+    ps.gen = ++ridgefill_part_gen;
+}
+
+void llama_context::ridgefill_seq_stage_tail(llama_seq_id seq, int32_t begin, int32_t count) {
+    if (!ridgefill_stream || seq < 0 || seq >= LLAMA_MAX_SEQ) { throw std::runtime_error("RidgeFill compact: invalid sequence"); }
+    auto & ps = ridgefill_part[seq];
+    if (ps.part != LLM_RIDGEFILL_PART_LATE || !ps.h_tail || begin < ps.h_keep_end || count <= 0 ||
+            begin > ps.lower_end - count || count > ps.h_tail->ne[1]) { throw std::runtime_error("RidgeFill compact: invalid staged tail range"); }
+    synchronize();
+    const int64_t started = ridgefill->profiling ? ggml_time_us() : 0;
+    ggml_backend_tensor_set(ps.h_tail, static_cast<const uint8_t *>(ps.h_buf->data) + size_t(begin)*ps.h_buf->nb[1], 0, size_t(count)*ps.h_buf->nb[1]);
+    ps.h_tail_begin = begin;
+    if (ridgefill->profiling) { llama_ridgefill_profile(ridgefill, "tail_upload", ps.stream_layer, begin, started, ggml_time_us()); }
+}
+
+int32_t llama_context::ridgefill_seq_get_s1_mass(llama_seq_id seq_id, double * out, int32_t n) const {
+    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || !ridgefill_s1_mass_ok[seq_id]) {
+        LLAMA_LOG_ERROR("%s: seq_id %d: no complete S1 probe\n", __func__, seq_id);
+        return -1;
+    }
+    const auto & m = ridgefill_s1_mass[seq_id];
+    if (!out || n < (int32_t) m.size()) {
+        LLAMA_LOG_ERROR("%s: seq_id %d: the output needs room for %zu values\n", __func__, seq_id, m.size());
+        return -1;
+    }
+    std::copy(m.begin(), m.end(), out);
+    return (int32_t) m.size();
+}
+
+int32_t llama_context::ridgefill_seq_set_vtail(llama_seq_id seq_id, bool enabled, int32_t rows) {
+    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || rows < 1) {
+        LLAMA_LOG_ERROR("%s: seq_id %d: vtail refused (rows %d must be >= 1)\n", __func__, seq_id, rows);
+        return -1;
+    }
+    ridgefill_vtail[seq_id].on   = enabled;
+    ridgefill_vtail[seq_id].rows = rows;
+    ridgefill_vtail[seq_id].scales.clear();
+    return 0;
+}
+
+int32_t llama_context::ridgefill_seq_get_vtail_scales(llama_seq_id seq_id, float * out, int32_t n) const {
+    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || ridgefill_vtail[seq_id].scales.empty()) {
+        return -1;
+    }
+    const auto & s = ridgefill_vtail[seq_id].scales;
+    if (!out || n < (int32_t) s.size()) {
+        return -1;
+    }
+    std::copy(s.begin(), s.end(), out);
+    return (int32_t) s.size();
+}
+
+bool llama_context::ridgefill_check_parts(const llama_batch & batch_inp, bool & replay) const {
+    replay = false;
+
+    llama_seq_id seq_lower = -1;
+    llama_seq_id seq_late  = -1;
+    bool         other     = false;
+
+    std::array<llama_pos, LLAMA_MAX_SEQ> next;
+    next.fill(-1);
+
+    // llama_batch_get_one batches have no pos/seq_id/n_seq_id/logits arrays: every token belongs to sequence 0 and
+    // continues the sequence's positions (e.g. the warmup). Filled tokens are pos < p_end, so a null pos means the
+    // token is not filled - the same conclusion the memory's position check reaches for a fresh sequence
+    const bool          seq_one   = batch_inp.seq_id == nullptr;
+    const llama_pos *   pos_arr   = batch_inp.pos;
+    static const llama_seq_id seq_zero = 0;
+
+    for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+        const llama_seq_id * sids = seq_one ? &seq_zero : batch_inp.seq_id[i];
+        const int32_t        n_s  = seq_one ? 1 : batch_inp.n_seq_id[i];
+        const llama_pos      pos0 = pos_arr ? pos_arr[i] : 0;
+        const bool           outp = batch_inp.logits && batch_inp.logits[i] != 0;
+        bool part = false;
+        for (int32_t si = 0; si < n_s; ++si) {
+            const llama_seq_id s = sids[si];
+            if (s < 0 || s >= LLAMA_MAX_SEQ) {
+                continue;
+            }
+            const auto & ps = ridgefill_part[s];
+            if (ridgefill && ridgefill->streamed && ps.stream_layer < 0 && pos0 < ridgefill_p_end[s] && ps.part != LLM_RIDGEFILL_PART_LOWER) {
+                LLAMA_LOG_ERROR("%s: streamed projector needs the layer-major RidgeFill driver\n", __func__);
+                return false;
+            }
+            if (ps.part == LLM_RIDGEFILL_PART_FULL) { continue; }
+            part = true;
+            if (n_s != 1) {
+                LLAMA_LOG_ERROR("%s: seq_id %d: a RidgeFill sweep row cannot belong to several sequences\n", __func__, s);
+                return false;
+            }
+            llama_pos  & nxt = next[s];
+            if (nxt < 0) {
+                nxt = ps.part == LLM_RIDGEFILL_PART_LOWER ? ps.lower_end : ps.late_end;
+            }
+            // the replay parts' row ranges: LATE [.., LOWER rows), S1_FILL [0, p_end), S1_PROBE [s1_begin, s1_end)
+            const llama_pos bound = ps.part == LLM_RIDGEFILL_PART_LATE     ? (ps.stream_layer >= 0 ? ps.stream_end : ps.lower_end) :
+                                    ps.part == LLM_RIDGEFILL_PART_S1_FILL  ? ridgefill_p_end[s] :
+                                    ps.part == LLM_RIDGEFILL_PART_S1_PROBE ? ps.s1_end : (llama_pos) ps.h_buf->ne[1];
+            if (pos0 != nxt || nxt >= ps.h_buf->ne[1] || nxt >= bound) {
+                LLAMA_LOG_ERROR("%s: seq_id %d: RidgeFill sweep rows must arrive in order (expected pos %d, got %d) and stay "
+                        "inside the part's range (end %d) and h_buf (%lld rows)\n", __func__, s, nxt, pos0, bound,
+                        (long long) ps.h_buf->ne[1]);
+                return false;
+            }
+            ++nxt;
+            if ((ps.part == LLM_RIDGEFILL_PART_S1_FILL || ps.part == LLM_RIDGEFILL_PART_S1_PROBE) && outp) {
+                LLAMA_LOG_ERROR("%s: seq_id %d: an S1 row cannot be an output (no output head)\n", __func__, s);
+                return false;
+            }
+            if (ps.part == LLM_RIDGEFILL_PART_LOWER) {
+                if (outp) {
+                    LLAMA_LOG_ERROR("%s: seq_id %d: a RidgeFill LOWER row cannot be an output (no output head)\n", __func__, s);
+                    return false;
+                }
+                if (seq_lower >= 0 && seq_lower != s) {
+                    // the split keeps them apart (one sequence per part ubatch), but this case is not tested yet
+                    LLAMA_LOG_ERROR("%s: RidgeFill LOWER rows of two sequences (%d, %d) in one batch\n", __func__, seq_lower, s);
+                    return false;
+                }
+                seq_lower = s;
+            } else {
+                if (seq_late >= 0 && seq_late != s) {
+                    LLAMA_LOG_ERROR("%s: RidgeFill LATE rows of two sequences (%d, %d) in one batch\n", __func__, seq_late, s);
+                    return false;
+                }
+                seq_late = s;
+            }
+        }
+        other = other || !part;
+    }
+
+    if (seq_late >= 0 && (other || seq_lower >= 0)) {
+        LLAMA_LOG_ERROR("%s: seq_id %d: a RidgeFill LATE batch (a replay) holds the LATE rows of one sequence only\n", __func__, seq_late);
+        return false;
+    }
+
+    // vtail: the first tail ubatch of a LATE replay holds >= c_eff rows; a single-pass tail is refused
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        const auto & vt = ridgefill_vtail[s];
+        const llama_pos p_end = ridgefill_p_end[s];
+        if (!vt.on || p_end <= 0) {
+            continue;
+        }
+        int32_t n_first = 0;
+        bool    tail    = false;
+        for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+            const int32_t    ns   = seq_one ? 1 : batch_inp.n_seq_id[i];
+            const llama_seq_id sq = seq_one ? 0 : batch_inp.seq_id[i][0];
+            const llama_pos  pos  = pos_arr ? pos_arr[i] : 0;
+            if (ns != 1 || sq != s || pos < p_end) {
+                continue;
+            }
+            tail = true;
+            if (pos == p_end + n_first) {
+                ++n_first;
+            }
+        }
+        if (!tail) {
+            continue;
+        }
+        const auto & ps = ridgefill_part[s];
+        if (ps.part == LLM_RIDGEFILL_PART_FULL) {
+            LLAMA_LOG_ERROR("%s: seq_id %d: vtail requires the two-sweep flow (a LATE replay), not a single-pass tail\n", __func__, s);
+            return false;
+        }
+        if (ps.part == LLM_RIDGEFILL_PART_LATE && n_first > 0) {
+            const int32_t c_eff = std::min<int32_t>(vt.rows, ps.lower_end - p_end);
+            if (n_first < c_eff || (int32_t) cparams.n_ubatch < c_eff) {
+                LLAMA_LOG_ERROR("%s: seq_id %d: vtail needs the first tail ubatch to hold %d rows from pos %d (batch has %d, "
+                        "n_ubatch %u)\n", __func__, s, c_eff, p_end, n_first, cparams.n_ubatch);
+                return false;
+            }
+        }
+    }
+
+    replay = seq_late >= 0;
+
+    return true;
+}
+
+bool llama_context::ridgefill_correct(const llama_ubatch & ubatch) const {
+    if (ridgefill_alpha == 0.0f || ridgefill->n_gdn_late == 0 || !ubatch.equal_seqs()) {
+        return false;
+    }
+
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        const uint32_t i_last = (s + 1)*ubatch.n_seq_tokens - 1;
+        if (ubatch.pos[i_last] + 1 == ridgefill_p_end[ubatch.seq_id[i_last][0]]) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+llm_graph_params_ridgefill llama_context::ridgefill_graph_params(const llama_ubatch & ubatch, uint32_t n_outputs) const {
+    if (ridgefill_reserve_params) {
+        return *ridgefill_reserve_params; // sched_reserve: a RidgeFill graph variant
+    }
+
+    llm_graph_params_ridgefill res;
+
+    if (!ridgefill || ubatch.n_tokens == 0 || ubatch.n_seq_id[0] != 1) {
+        return res;
+    }
+
+    // the ubatch split does not mix filled and other tokens or parts, and filled tokens are never outputs
+    const llama_seq_id seq  = ubatch.seq_id[0][0];
+    const auto &       ps   = ridgefill_part[seq];
+    const bool         fill = ps.part != LLM_RIDGEFILL_PART_LOWER && n_outputs == 0 && ridgefill_is_fill(seq, ubatch.pos[0]);
+
+    if (ps.part == LLM_RIDGEFILL_PART_FULL && !fill) {
+        return res;
+    }
+
+    res.rf    = ridgefill;
+    res.p_end = ridgefill_p_end.data();
+    res.stream_layer = ps.stream_layer;
+    res.stream_host_tail = ps.h_compact && ubatch.pos[0] >= ps.h_keep_end;
+    if (ps.stream_layer >= 0) {
+        res.stream_w = ridgefill_stream->weight(ps.stream_layer);
+        res.stream_b = ridgefill_stream->bias(ps.stream_layer);
+    }
+
+    if (fill && ps.part == LLM_RIDGEFILL_PART_S1_FILL) {
+        // S1 pass 1: the speed fill of the late attention layers (no exact rows, no GDN, no correction)
+        res.fill         = LLM_RIDGEFILL_FILL_BULK;
+        res.s1_attn_only = true;
+    } else if (fill) {
+        res.n_rows   = llama_ridgefill_ubatch_rows(ubatch, ridgefill_rows.data(), nullptr);
+        res.fill     = res.n_rows > 0 ? LLM_RIDGEFILL_FILL_MASKED : LLM_RIDGEFILL_FILL_BULK;
+        res.correct  = ridgefill_correct(ubatch);
+        res.alpha    = res.correct ? ridgefill_alpha : 0.0f;
+        res.rows_seq = res.n_rows > 0 ? ridgefill_rows.data() : nullptr;
+        res.reuse_kv = ps.part == LLM_RIDGEFILL_PART_LATE && ridgefill->trim_kv && ps.prefix_kv_filled;
+    }
+
+    res.s1_probe = ps.part == LLM_RIDGEFILL_PART_S1_PROBE;
+
+    const auto & vt = ridgefill_vtail[seq];
+    if (ps.part == LLM_RIDGEFILL_PART_LATE && !fill && vt.on && ridgefill_p_end[seq] > 0 && ubatch.pos[0] == ridgefill_p_end[seq]) {
+        res.vtail_rows = std::min<int32_t>(vt.rows, ps.lower_end - ridgefill_p_end[seq]);
+        res.rows_vtail = &ridgefill_rows[seq];
+    }
+    if (res.stream_layer >= 0 && model.hparams.is_recr(res.stream_layer)) { res.vtail_rows = 0; }
+
+    if (ps.part != LLM_RIDGEFILL_PART_FULL) {
+        res.part       = ps.part;
+        res.part_state = &ps;
+        res.part_gen   = ps.gen;
+        if (ps.part == LLM_RIDGEFILL_PART_LOWER && ps.win_n > 0) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                res.n_win += ubatch.pos[i] >= ps.win_begin && ubatch.pos[i] < ps.win_begin + ps.win_n;
+            }
+        }
+    }
+
+    return res;
+}
+
+bool llama_context::ridgefill_is_fill(llama_seq_id seq_id, llama_pos pos) const {
+    return ridgefill && pos < ridgefill_p_end[seq_id];
+}
+
+bool llama_context::ridgefill_mark() {
+    const llama_batch & batch = balloc->get_batch();
+
+    std::vector<int8_t> fill(batch.n_tokens, 0);
+
+    bool has_fill = false;
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        // the two-sweep parts: 2 LOWER, 3 LATE filled, 4 LATE exact (one class per ubatch, as filled vs exact)
+        if (batch.n_seq_id[i] == 1 && ridgefill_part[batch.seq_id[i][0]].part != LLM_RIDGEFILL_PART_FULL) {
+            const bool lower = ridgefill_part[batch.seq_id[i][0]].part == LLM_RIDGEFILL_PART_LOWER;
+            const bool f     = ridgefill_is_fill(batch.seq_id[i][0], batch.pos[i]);
+            fill[i]  = lower ? 2 : f ? 3 : 4;
+            has_fill = true;
+            if (lower || !f) {
+                continue;
+            }
+        }
+
+        if (batch.n_seq_id[i] != 1 || !ridgefill_is_fill(batch.seq_id[i][0], batch.pos[i])) {
+            continue;
+        }
+
+        if (batch.logits[i]) {
+            LLAMA_LOG_ERROR("%s: token %d (seq_id %d, pos %d) is filled by RidgeFill and cannot be an output\n",
+                    __func__, i, batch.seq_id[i][0], batch.pos[i]);
+            return false;
+        }
+
+        if (!ridgefill_rows[batch.seq_id[i][0]].empty()) {
+            if (ridgefill_alpha != 0.0f && ridgefill->n_gdn_late > 0) {
+                LLAMA_LOG_ERROR("%s: seq_id %d: RidgeFill quality mode with alpha %g needs the rho-scaled correction, "
+                        "which this build does not implement; use alpha 0\n", __func__, batch.seq_id[i][0], ridgefill_alpha);
+                return false;
+            }
+            if (!cparams.kv_unified && cparams.n_seq_max > 1 && ridgefill_part[batch.seq_id[i][0]].part == LLM_RIDGEFILL_PART_FULL) {
+                LLAMA_LOG_ERROR("%s: seq_id %d: RidgeFill single-pass quality mode with parallel sequences needs a unified KV cache "
+                        "(--kv-unified); use the two-sweep flow for separate KV streams\n", __func__, batch.seq_id[i][0]);
+                return false;
+            }
+        }
+
+        fill[i]  = fill[i] ? fill[i] : 1;
+        has_fill = true;
+    }
+
+    if (has_fill) {
+        balloc->set_fill(std::move(fill));
+    }
+
+    return true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const bool rf_profile = ridgefill && ridgefill->profiling;
+    const int32_t rf_layer = rf_profile ? ridgefill_part[ubatch.seq_id[0][0]].stream_layer : -1;
+    const int32_t rf_pos = rf_profile ? ubatch.pos[0] : -1;
+    int64_t rf_time = rf_profile ? ggml_time_us() : 0;
+
     // a peer round's host time; a decode round on the second scheduler, not another prompt
     // and, after the first job, a decode-sized batch there with no job active (LLAMA_TU_INJ_DECODE)
     const bool tu_peer_round = (tu_job.active || (tu_job_seen && tu_inj_decode())) && inj_arena;
@@ -1902,6 +2660,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
     }
+    if (rf_profile) { llama_ridgefill_profile(ridgefill, "memory_apply", rf_layer, rf_pos, rf_time, ggml_time_us()); }
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -1930,11 +2689,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        rf_time = rf_profile ? ggml_time_us() : 0;
         gf_res_prev_active = nullptr;
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (rf_profile) { llama_ridgefill_profile(ridgefill, "graph_reset", rf_layer, rf_pos, rf_time, ggml_time_us()); rf_time = ggml_time_us(); }
 
         // [TAG_SCHED_COPY0] with pipeline parallelism every alloc takes the next input copy slot, so a decode-sized
         // graph rebuilt each round (the draft's catch-up and step 0) gets different input-copy pointers every time,
@@ -1953,6 +2714,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             GGML_RT_SCOPE("llm.build");
             gf = model.build_graph(gparams);
         }
+        if (rf_profile) { llama_ridgefill_profile(ridgefill, "graph_build", rf_layer, rf_pos, rf_time, ggml_time_us()); rf_time = ggml_time_us(); }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1974,6 +2736,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        if (rf_profile) { llama_ridgefill_profile(ridgefill, "graph_alloc", rf_layer, rf_pos, rf_time, ggml_time_us()); }
     }
 
     // [TAG_SPEC_PIPE_LOOSE] a reused graph keeps the record of its build
@@ -1988,11 +2751,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         GGML_RT_SCOPE("llm.set_inputs");
         ggml_backend_sched_wait_uploads(sched.get()); // the previous uploads from these inputs are done
+        rf_time = rf_profile ? ggml_time_us() : 0;
         res->set_inputs(&ubatch);
+        if (rf_profile) { llama_ridgefill_profile(ridgefill, "set_inputs", rf_layer, rf_pos, rf_time, ggml_time_us()); }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    rf_time = rf_profile ? ggml_time_us() : 0;
     if (tu_peer_round) {
         const int64_t t_peer_inputs = ggml_time_us() - t_peer0;
         tu_peer.n++;
@@ -2014,6 +2780,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         GGML_RT_SCOPE("llm.graph_compute");
         status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     }
+    if (rf_profile) { llama_ridgefill_profile(ridgefill, "compute_submit", rf_layer, rf_pos, rf_time, ggml_time_us()); }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2375,9 +3142,23 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all)) {
-        LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+    // RidgeFill sweeps: a LATE batch replays positions already in the memory, so it is validated without the
+    // memory's position check (llama_memory_hybrid::init_replay checks that every position is in the cache)
+    bool rf_replay = false;
+    if (ridgefill && !ridgefill_check_parts(batch_inp, rf_replay)) {
         return -1;
+    }
+
+    {
+        // [RIDGEFILL+BWE] stock carries the memory in the batch (llama_batch_ext::mem); BWE passes it to init -
+        // a replay batch has explicit positions, so skipping the memory skips its position check
+        const llama_memory_i * mem_inp = rf_replay ? nullptr : memory.get();
+        const bool ok = balloc->init(batch_inp, vocab, mem_inp, n_embd, n_seq_max, output_all);
+
+        if (!ok) {
+            LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+            return -1;
+        }
     }
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
@@ -2395,6 +3176,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
     GGML_ASSERT(n_tokens_all <= cparams.n_batch);
 
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+
+    if (ridgefill && !ridgefill_mark()) {
+        return -1;
+    }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
@@ -2526,7 +3311,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
+        if (rf_replay) {
+            // an S1 probe starts the late GDN layers from zero at its window's first row
+            std::array<llama_pos, LLAMA_MAX_SEQ> zero_pos;
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                zero_pos[s] = ridgefill_part[s].part == LLM_RIDGEFILL_PART_S1_PROBE ? ridgefill_part[s].s1_begin : -1;
+            }
+            mctx = static_cast<llama_memory_hybrid *>(memory.get())->init_replay(*balloc, cparams.n_ubatch, zero_pos.data());
+            if (mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: RidgeFill LATE replay: the batch's positions are not all in the memory\n", __func__);
+                return -1;
+            }
+        } else {
+            mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
+        }
         if (!mctx) {
             return -2;
         }
@@ -2672,6 +3470,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     continue;
                 }
 
+                if (ridgefill && ridgefill_part[s].part != LLM_RIDGEFILL_PART_FULL) {
+                    // a sweep cannot be resumed from the middle: clear the sequence, back to FULL (L-C's draft)
+                    LLAMA_LOG_WARN("%s: RidgeFill sweep of seq_id = %d failed at pos %d: clearing the sequence\n", __func__, s, pos_min[s]);
+                    memory->seq_rm(s, -1, -1);
+                    ridgefill_part[s] = llama_ridgefill_part_state();
+                    ridgefill_part[s].gen = ++ridgefill_part_gen;
+                    continue;
+                }
+
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
                 memory->seq_rm(s, pos_min[s], -1);
@@ -2725,6 +3532,62 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
             mtp_chain.synced = false;
         }
+
+        if (ridgefill) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                auto & ps = ridgefill_part[ubatch.seq_id[i][0]];
+                if (ps.part == LLM_RIDGEFILL_PART_LOWER) {
+                    ps.lower_end = std::max(ps.lower_end, ubatch.pos[i] + 1);
+                } else if (ps.part != LLM_RIDGEFILL_PART_FULL) {
+                    ps.late_end  = std::max(ps.late_end,  ubatch.pos[i] + 1);
+                }
+            }
+
+            const llama_seq_id seq = ubatch.seq_id[0][0];
+
+            // S1 probe: the ubatch's attention mass per KV cell, added to the sequence's prefix positions
+            if (res->t_rf_mass) {
+                ggml_backend_sched_synchronize(sched.get());
+                std::vector<float> mass(ggml_nelements(res->t_rf_mass));
+                ggml_backend_tensor_get(res->t_rf_mass, mass.data(), 0, mass.size()*sizeof(float));
+                std::vector<llama_pos> cell_pos;
+                static_cast<const llama_memory_hybrid_context *>(mctx.get())->get_attn()->get_cell_pos(seq, cell_pos);
+                if (cparams.kv_unified && cparams.n_seq_max > 1) {
+                    GGML_ASSERT(mass.size() == size_t(ridgefill_part[seq].lower_end));
+                    cell_pos.resize(mass.size());
+                    for (size_t p = 0; p < cell_pos.size(); ++p) { cell_pos[p] = p; }
+                }
+                auto & acc = ridgefill_s1_mass[seq];
+                for (size_t c = 0; c < cell_pos.size() && c < mass.size(); ++c) {
+                    if (cell_pos[c] >= 0 && cell_pos[c] < (llama_pos) acc.size()) {
+                        acc[cell_pos[c]] += mass[c];
+                    }
+                }
+                const auto & ps = ridgefill_part[seq];
+                ridgefill_s1_mass_ok[seq] = ps.part == LLM_RIDGEFILL_PART_S1_PROBE && ps.late_end == ps.s1_end;
+            }
+
+
+
+            // vtail: the scales the first tail ubatch applied
+            if (res->t_rf_vtail) {
+                ggml_backend_sched_synchronize(sched.get());
+                auto & sc = ridgefill_vtail[seq].scales;
+                size_t offset = 0, count = ggml_nelements(res->t_rf_vtail);
+                if (ridgefill_part[seq].stream_layer >= 0) {
+                    size_t total = 0;
+                    for (int il = ridgefill->split; il < int(model.hparams.n_layer()); ++il) {
+                        if (model.hparams.is_recr(il)) { continue; }
+                        if (il < ridgefill_part[seq].stream_layer) { offset += model.hparams.n_head_kv(il); }
+                        total += model.hparams.n_head_kv(il);
+                    }
+                    if (sc.empty()) { sc.assign(total, NAN); }
+                } else { sc.resize(count); }
+                GGML_ASSERT(offset + count <= sc.size());
+                ggml_backend_tensor_get(res->t_rf_vtail, sc.data() + offset, 0, count*sizeof(float));
+            }
+        }
+
 
         extract_ubatch_outputs(res, ubatch, n_outputs_prev, n_tokens_prev, n_outputs_all, n_tokens_all);
 
@@ -2880,8 +3743,16 @@ void llama_context::extract_ubatch_outputs(const llm_graph_result * res, const l
 
     // [TAG_DFLASH2_FEAT_DEV] a one-ubatch decode of few tokens (a verify) keeps its layer inputs on the device
     // [TAG_TU_FEAT] a prompt job's groups copied them to tu_feat; job_step hands those out at publish
+    // a RidgeFill fill or sweep-part graph builds no layer inputs: the draft reads the stock graphs' ones only
+    const auto & rf_graph = res->get_params().ridgefill;
+    const bool rf_no_layer_inp = rf_graph.rf != nullptr &&
+            (rf_graph.fill != 0 || rf_graph.part != LLM_RIDGEFILL_PART_FULL);
     if (tu_job_extract) {
         // nothing: not the graph's layer inputs, and no host copy
+    } else if (rf_no_layer_inp) {
+        layer_inp_dev_t.clear();
+        layer_inp_dev_backend = nullptr;
+        layer_inp_dev_n       = 0;
     } else if (cparams.layer_inp_dev_rows > 0 && n_tokens_prev == 0 && ubatch.n_tokens == n_tokens_all &&
             (int32_t) ubatch.n_tokens <= cparams.layer_inp_dev_rows) {
         layer_inp_dev_t.clear();
@@ -4834,6 +5705,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     } else if (model.arch == LLM_ARCH_HRM_TEXT) {
         // the 128-slot looped graph needs roughly one stack per token budget
         res = std::max<uint32_t>(n_tokens * 80, 64u * model.n_tensors());
+    } else if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // every cache slot has its own conv stream, the K/V/attn/ffn stacks are ~40 nodes per slot
+        res = std::max<uint32_t>(n_tokens * 64, 64u * model.n_tensors());
     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_BAILINGMOE3 ||
@@ -4876,6 +5750,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (n_sampling_outputs_max > 1) {
         res += (n_sampling_outputs_max - 1) * n_sampling_nodes_max;
     }
+
+    // the RidgeFill graphs (the S1 probe's mass blocks scale with n_ctx / the block size)
+    res += (uint32_t) llama_ridgefill_extra_nodes(ridgefill, model.hparams, cparams.n_ctx, n_tokens);
+
     return res;
 }
 
@@ -5030,6 +5908,10 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * gf = model.build_graph(gparams);
 
+    if (gf && ridgefill && llama_ridgefill_debug().graph_check) {
+        llama_ridgefill_graph_peaks(gf, ridgefill_check_peaks[0], ridgefill_check_peaks[1], ridgefill_check_peaks[2]);
+    }
+
     this->n_outputs = save_n_outputs;
 
     // initialize scheduler with the specified graph
@@ -5065,6 +5947,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
+        /*.ridgefill   =*/ ridgefill_graph_params(ubatch, n_outputs),
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -6907,7 +7790,17 @@ bool llama_pipe_rows_independent(llama_context * ctx, int64_t n_more) {
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
-    ctx->set_embeddings_layer_inp(lid, value);
+    ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
+}
+
+// [PR33695] Qwen4-35B-A3B is the only target whose DFlash2 drafter was trained on the
+// block's attention-mix input; every other target keeps the stream mean.
+void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
+    const llama_model & target = ctx->get_model();
+    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP &&
+                          target.type == LLM_TYPE_35B_A3B &&
+                          variant == LLAMA_DFLASH_VARIANT_DFLASH2;
+    ctx->set_embeddings_layer_inp(lid, attn_mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, int32_t n_rows_max) {

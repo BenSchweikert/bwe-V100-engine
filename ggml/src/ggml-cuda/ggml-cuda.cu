@@ -3347,6 +3347,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 // a captured graph hard-codes its shapes, so with one key per split an alternating shape
 // (a speculative verify batch) resets warmup forever. O(1) on purpose: walking nodes undoes the
 // point of a cuda graph. A shape this fails to separate re-captures as before, so it cannot regress.
+// the first and the last node are often shape-free views (a KV cache view reports ne [0 1 1 1]), so a few
+// nodes spread over the graph are sampled: they carry the token count that separates a 1-token decode graph
+// from a speculative batch of the same node count
 static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     uint64_t key = (uint64_t) (uintptr_t) cgraph->nodes[0];
 
@@ -3356,9 +3359,13 @@ static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 
     mix(cgraph->n_nodes);
 
-    for (int d = 0; d < GGML_MAX_DIMS; d++) {
-        mix(cgraph->nodes[0]->ne[d]);
-        mix(cgraph->nodes[cgraph->n_nodes - 1]->ne[d]);
+    constexpr int N_SAMPLES = 7;
+    for (int k = 0; k < N_SAMPLES; k++) {
+        const ggml_tensor * node = cgraph->nodes[(cgraph->n_nodes - 1)*k/(N_SAMPLES - 1)];
+        for (int d = 0; d < GGML_MAX_DIMS; d++) {
+            mix(node->ne[d]);
+            mix(node->nb[d]);
+        }
     }
 
     return key;

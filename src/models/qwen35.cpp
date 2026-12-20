@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
+#include "llama-ridgefill.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -262,18 +263,36 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         GGML_ASSERT((il0 == 0) == !from_saved && (il1 == n_layer) == !to_saved);
     }
 
-    if (from_saved) {
+    // RidgeFill two-sweep prefill: a LATE ubatch starts at the split from h_S rows of the sweep buffer
+    auto * rf_part  = build_inp_ridgefill_part();
+    const int stream = ridgefill_params.stream_layer;
+    const int il_0  = stream >= 0 ? stream : rf_part && ridgefill_params.part != LLM_RIDGEFILL_PART_LOWER ? ridgefill->split : 0;
+
+    ggml_tensor * rf_h_S   = nullptr;                    // LATE / S1 parts: h_S of the ubatch rows (vtail's fill)
+    ggml_tensor * rf_mass  = nullptr;                    // S1_PROBE: the attention mass per KV cell
+    ggml_tensor * rf_scale = nullptr;                    // vtail: the scales applied
+    if (il_0 > 0) {
+        inpL = build_ridgefill_h_input(*this, rf_part);
+        rf_h_S = inpL;
+    } else if (from_saved) {
         inpL = ggml_view_2d(ctx0, tu_resid, n_embd, n_tokens, tu_resid->nb[1], 0);
         cb(inpL, "tu_resid_in", il0);
     } else {
         inpL = build_inp_embd(model.tok_embd);
         cb(inpL, "model.input_embed", -1);
     }
+    if (stream >= 0 && stream > ridgefill->split && ridgefill_params.fill == LLM_RIDGEFILL_FILL_NONE) {
+        inpL = ggml_get_rows(ctx0, rf_part->params.part_state->stream_carry, rf_part->carry_rows);
+    }
 
     auto * inp = build_inp_mem_hybrid();
+    if (rf_part && rf_part->attention_mask && ridgefill_params.fill == LLM_RIDGEFILL_FILL_NONE) {
+        inp->get_attn()->self_kq_mask_cnv = rf_part->attention_mask;
+    }
 
-    ggml_tensor * inp_pos     = build_inp_pos();
+    ggml_tensor * inp_pos     = stream >= 0 && hparams.is_recr(stream) ? nullptr : build_inp_pos();
     ggml_tensor * inp_out_ids = to_saved ? nullptr : build_inp_out_ids();
+    if (stream >= 0 && inp_pos) { ggml_build_forward_expand(gf, inp_pos); }
 
     // under --split-mode tensor a prefill ubatch runs as two halves interleaved layer by layer (build_tbo)
     if (tbo_applies()) {
@@ -283,7 +302,37 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     }
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = il0; il < il1; ++il) {
+    const int il_rf_begin = std::max(il0, il_0);
+    const int il_rf_end   = stream >= 0 ? stream + 1 : il1;
+    for (int il = il_rf_begin; il < il_rf_end; ++il) {
+        if (rf_part && ridgefill_params.part == LLM_RIDGEFILL_PART_LOWER) {
+            // RidgeFill sweep 1: the lower layers only; h_S (and window layer inputs) go to the sweep buffers
+            build_ridgefill_capture(*this, rf_part, inpL, il);
+            if (il == ridgefill->split) {
+                // no output head; the inputs set_inputs() writes must exist even if the lower layers do not read them
+                ggml_build_forward_expand(gf, inp_pos);
+                if (inp_out_ids) {
+                    ggml_build_forward_expand(gf, inp_out_ids);
+                }
+                return;
+            }
+        }
+        if (ridgefill && (il == ridgefill->split || il == stream) && ridgefill_params.fill != LLM_RIDGEFILL_FILL_NONE) {
+            // RidgeFill: a filled ubatch writes the late layers' caches from h_S and has no output head
+            auto * rows = build_inp_ridgefill(inp->get_attn());
+            if (stream >= 0 && rows && rows->pos) { ggml_build_forward_expand(gf, rows->pos); }
+            // [TAG_RIDGEFILL_BG] a filled ubatch stops here, so this is the last place h_S exists: keep it reachable as
+            // the layer's input, which set_outputs turns into a graph output when the caller asked for that layer
+            // (the background exactify spools it instead of recomputing the lower layers)
+            res->t_layer_inp[il] = inpL;
+            build_ridgefill_late(*this, model, inpL, rows, inp_pos, inp->get_attn(), inp->get_recr(),
+                    (llm_ridgefill_fill) ridgefill_params.fill, rf_part);
+            if (inp_pos) { ggml_build_forward_expand(gf, inp_pos); }
+            if (inp_out_ids) {
+                ggml_build_forward_expand(gf, inp_out_ids);
+            }
+            return;
+        }
         res->t_layer_inp[il] = inpL;
 
         // [TAG_TU_FEAT] a prompt job's group keeps the layer's input for the draft in the job's buffer; expanded first, so it
@@ -308,7 +357,14 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            if (rf_part && ridgefill_params.s1_probe) {
+                cur = build_ridgefill_s1_attn(*this, model, rf_part, cur, inp_pos, inp->get_attn(), il, &rf_mass);
+            } else {
+                if (rf_part && ridgefill_params.vtail_rows > 0) {
+                    build_ridgefill_vtail(*this, model, rf_part, cur, rf_h_S, inp->get_attn(), il, &rf_scale);
+                }
+                cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            }
         }
 
         if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
@@ -340,6 +396,27 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
         // Input for next layer
         inpL = cur;
+    }
+
+    if (rf_scale) {
+        res->t_rf_vtail = rf_scale;
+        ggml_set_output(rf_scale);
+        ggml_build_forward_expand(gf, rf_scale);
+    }
+    if (rf_mass) {
+        // S1_PROBE: the window rows have no output head; their mass is the result
+        res->t_rf_mass = rf_mass;
+        ggml_set_output(rf_mass);
+        ggml_build_forward_expand(gf, rf_mass);
+        if (inp_out_ids) {
+            ggml_build_forward_expand(gf, inp_out_ids);
+        }
+        return;
+    }
+    if (stream >= 0 && stream + 1 < n_layer) {
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, rf_part->params.part_state->stream_carry, inpL, rf_part->carry_rows));
+        if (inp_out_ids) { ggml_build_forward_expand(gf, inp_out_ids); }
+        return;
     }
 
     // the residual after layer il1 - 1, for the next group

@@ -5,10 +5,13 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-ridgefill.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -81,7 +84,7 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
              const char *   name_tag) :
-    model(model), hparams(hparams), v_trans(v_trans),
+    model(model), hparams(hparams), ridgefill_profile(llama_ridgefill_debug().profiling), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -1296,6 +1299,75 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     return res;
 }
 
+void llama_kv_cache::get_cell_pos(const slot_info & sinfo, llama_seq_id seq_id, uint32_t n_kv, std::vector<llama_pos> & out) const {
+    out.assign(n_kv, -1);
+    if (sinfo.empty() || sinfo.n_stream() != 1) {
+        return;
+    }
+    const auto & cells = v_cells[sinfo.strm[0]];
+    for (uint32_t i = 0; i < n_kv && i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+            out[i] = cells.pos_get(i);
+        }
+    }
+}
+
+llama_kv_cache::slot_info llama_kv_cache::find_slot_replay(const llama_ubatch & ubatch) const {
+    const int64_t started = ridgefill_profile ? ggml_time_us() : 0;
+    struct profile_scope {
+        bool enabled;
+        llama_pos pos;
+        int64_t begin;
+        ~profile_scope() {
+            if (enabled) {
+                LLAMA_LOG_INFO("RF_PROFILE phase=replay_lookup layer=-2 pos=%d begin_us=%" PRId64 " end_us=%" PRId64 "\n", pos, begin, ggml_time_us());
+            }
+        }
+    } trace{ridgefill_profile, ubatch.n_tokens ? ubatch.pos[0] : -1, started};
+    slot_info res = {
+        /*.s0   =*/ 0,
+        /*.s1   =*/ 0,
+        /*.strm =*/ { },
+        /*.idxs =*/ { },
+    };
+
+    if (ubatch.n_seqs_unq != 1 || other) {
+        return res;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id_unq[0];
+    const uint32_t     strm   = seq_to_stream[seq_id];
+    const auto &       cells  = v_cells[strm];
+
+    const uint32_t missing = UINT32_MAX;
+    const auto & index = cells.seq_pos_get(seq_id);
+
+    res.s0 = strm;
+    res.s1 = strm;
+    res.resize(1);
+    res.strm[0] = strm;
+    res.idxs[0].reserve(ubatch.n_tokens);
+
+    const bool merge = llama_ridgefill_ubatch_dense(ubatch);
+    auto cursor = merge ? index.lower_bound({ubatch.pos[0], 0}) : index.end();
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        uint32_t cell = missing;
+        if (merge) {
+            while (cursor != index.end() && cursor->first == ubatch.pos[i]) { cell = cursor->second; ++cursor; }
+        } else {
+            auto it = index.upper_bound({ubatch.pos[i], missing});
+            if (it != index.begin() && (--it)->first == ubatch.pos[i]) { cell = it->second; }
+        }
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id || cell == missing || cells.seq_count(cell) != 1) {
+            res.clear();
+            return res;
+        }
+        res.idxs[0].push_back(cell);
+    }
+
+    return res;
+}
+
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -1402,6 +1474,12 @@ uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
+}
+
+uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    return seq_to_stream[seq_id];
 }
 
 uint32_t llama_kv_cache::get_n_stream() const {
@@ -3986,10 +4064,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+        llama_kv_cache * kv) : llama_kv_cache_context(kv, false) {
+}
+
+llama_kv_cache_context::llama_kv_cache_context(
+        llama_kv_cache * kv,
+        bool single_stream) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
 
-    const uint32_t n_stream = kv->get_n_stream();
+    const uint32_t n_stream = single_stream ? 1 : kv->get_n_stream();
 
     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
     sinfos.resize(1);
@@ -4018,6 +4101,13 @@ llama_kv_cache_context::llama_kv_cache_context(
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
 }
 
+llama_kv_cache_context::llama_kv_cache_context(
+        llama_kv_cache * kv,
+        llama_kv_cache::slot_info_vec_t sinfos,
+        std::vector<llama_ubatch> ubatches,
+        bool replay) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), replay(replay), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
+}
+
 llama_kv_cache_context::~llama_kv_cache_context() = default;
 
 bool llama_kv_cache_context::next() {
@@ -4040,7 +4130,10 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
-    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    // RidgeFill replay: the cells already hold these positions (apply_ubatch would purge the sequence's positions)
+    if (!replay) {
+        kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    }
     n_kv_eff = kv->get_n_kv(sinfos[i_cur]);
 
     // a decode graph over the whole cache (see the cache's constructor); the used count n_kv_eff goes in as data
@@ -4089,6 +4182,30 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_cur];
+}
+
+void llama_kv_cache_context::get_cell_pos(llama_seq_id seq_id, std::vector<llama_pos> & out) const {
+    kv->get_cell_pos(sinfos[i_cur], seq_id, n_kv, out);
+}
+
+bool llama_kv_cache_context::ridgefill_dense_causal(const llama_ubatch & ubatch) const {
+    if (!ubatch.n_tokens || ubatch.n_seqs_unq != 1 || sinfos[i_cur].n_stream() != 1) { return false; }
+    const auto seq = ubatch.seq_id_unq[0];
+    const auto & cells = kv->get_cells(seq);
+    const int64_t first = ubatch.pos[0];
+    const int64_t last = first + ubatch.n_tokens - 1;
+    if (first < 0 || last >= n_kv || last >= int64_t(cells.size())) { return false; }
+    for (uint32_t i = 0; i < uint32_t(n_kv); ++i) {
+        if (i >= cells.size() || cells.is_empty(i) || !cells.seq_has(i, seq)) {
+            if (i <= uint64_t(last)) { return false; }
+        } else if (cells.pos_get(i) != int64_t(i)) { return false; }
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.pos[i] != first + i || ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq) { return false; }
+        if (ubatch.is_pos_2d() && cells.ext_get(ubatch.pos[i]).is_2d_gt(
+                ubatch.pos[i + 2*ubatch.n_tokens], ubatch.pos[i + ubatch.n_tokens])) { return false; }
+    }
+    return true;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv() const {

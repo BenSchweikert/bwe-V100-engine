@@ -381,6 +381,10 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 // [TAG_RS_REPLAY] the ring rows of each sequence's last ring_m tokens (the hybrid inputs fill s_copy themselves and call this)
 void llm_graph_input_rs::set_input_ring(const llama_ubatch * ubatch) {
     if (ring_idx) {
+        if (ring_idx->buffer == nullptr) {
+            // no GDN layer in this graph (a RidgeFill part or a job group that ends at the split) writes the ring
+            return;
+        }
         GGML_ASSERT(ggml_backend_buffer_is_host(ring_idx->buffer));
         GGML_ASSERT(ring_idx->ne[0] == (int64_t) ring_m * ubatch->n_seqs);
         int32_t * data = (int32_t *) ring_idx->data;
@@ -1186,20 +1190,25 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    // the idxs are left unallocated when the graph has no attention layer (a RidgeFill LOWER pass below the split)
+    if (inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. the MTP draft's catch-up, [TAG_MTP_CATCHUP_NOREAD])
+    // (e.g. the MTP draft's catch-up [TAG_MTP_CATCHUP_NOREAD], or a RidgeFill-filled ubatch)
     if (inp_attn->self_kq_mask->buffer) {
         mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
     }
 
-    if (inp_attn->self_k_rot) {
+    if (inp_attn->self_k_rot && inp_attn->self_k_rot->buffer) {
         mctx->get_attn()->set_input_k_rot(inp_attn->self_k_rot);
     }
 
-    if (inp_attn->self_v_rot) {
+    if (inp_attn->self_v_rot && inp_attn->self_v_rot->buffer) {
         mctx->get_attn()->set_input_v_rot(inp_attn->self_v_rot);
     }
 
@@ -1211,7 +1220,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // unallocated when the graph runs no recurrent layer (a RidgeFill S1_FILL pass)
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1450,6 +1460,8 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_rf_mass     = nullptr;
+    t_rf_vtail    = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1502,13 +1514,22 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     // [TAG_TU_FEAT] a prompt job's group copies its layers' inputs to the job's buffers instead (tu_feat)
     // [TAG_RS_REPLAY] a replay graph has no layer inputs
+    // [TAG_RIDGEFILL_BG] a RidgeFill fill graph returns at the split and a sweep part (LOWER, LATE, S1) starts at or
+    // after the split, so they build only some of the layer inputs: those they do build become outputs when asked for
+    // (a fill graph keeps the split itself, so h_S can be spooled for the background exactify), the rest are skipped
+    const bool rf_partial_layer_inp = params.ridgefill.rf != nullptr &&
+            (params.ridgefill.fill != 0 || params.ridgefill.part != LLM_RIDGEFILL_PART_FULL);
     if (params.tu_mode == LLM_GRAPH_TU_NONE && params.gtype != LLM_GRAPH_TYPE_RS_REPLAY) {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
-            if (embeddings_layer_inp[il]) {
-                GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
-                ggml_set_output(t_layer_inp[il]);
+            if (!embeddings_layer_inp[il]) {
+                continue;
             }
+            if (t_layer_inp[il] == nullptr) {
+                GGML_ASSERT(rf_partial_layer_inp && "layer input tensor is null");
+                continue;
+            }
+            ggml_set_output(t_layer_inp[il]);
         }
     }
     for (auto * tensor : t_sampled) {
@@ -1619,6 +1640,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
+    ridgefill        (params.ridgefill.rf),
+    ridgefill_params (params.ridgefill),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -2169,7 +2192,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
             ggml_prec_set_acc(logits, GGML_PREC_F32);
         }
         cb(logits, "ffn_moe_logits", il);
@@ -2284,7 +2307,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         // Avoid division by zero, clamp to smallest number representable by F16
-        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+        if (hparams.expert_weights_norm_eps > 0.0f) {
+            weights_sum = ggml_add(ctx0, weights_sum, ggml_fill(ctx0, weights_sum, hparams.expert_weights_norm_eps));
+        } else {
+            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+        }
         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
 
         weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
@@ -2401,6 +2428,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 GGML_ASSERT(has_gate);
                 const float beta = hparams.situ_beta;
                 const float lb   = hparams.situ_linear_beta;
+
+                // the fused gate_up split hands over strided views; the scale below needs contiguous operands
+                cur = ggml_cont(ctx0, cur);
+                up  = ggml_cont(ctx0, up);
 
                 ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                 act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
@@ -2848,6 +2879,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         if (!v_trans) {
             // note: avoid this branch
+            // a block-quantized V cannot be transposed by a same-type copy here (the CUDA cpy has no such route),
+            // so dequantize it first; only a wrapped sliding window or a small cache reaches this with a quantized V
+            if (ggml_is_quantized(v->type)) {
+                v = ggml_cast(ctx0, v, GGML_TYPE_F32);
+                cb(v, "v_dequant", il);
+            }
             v = ggml_cont(ctx0, ggml_transpose(ctx0, v));
             cb(v, "v_cont", il);
         }

@@ -1237,6 +1237,16 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_SELECTOR_PREV   = auto()
     DFLASH_SELECTOR_NEXT   = auto()
     DFLASH_SELECTOR_HIDDEN = auto()
+    # dspine code bridge
+    BRIDGE_CODEBOOK        = auto()
+    BRIDGE_READ            = auto()
+    BRIDGE_EARLY_READ      = auto()
+    BRIDGE_WRITE           = auto()
+    BRIDGE_GATE            = auto()
+    BRIDGE_GATE_BIAS       = auto()
+    BRIDGE_PRED_GATE       = auto()
+    BRIDGE_PREV            = auto()
+    BRIDGE_OUT             = auto()
     # lfm2 audio
     A_ENC_NORM_CONV        = auto()
     A_ENC_LINEAR_POS       = auto()
@@ -2038,6 +2048,15 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_SELECTOR_PREV:      "selector_predecessor",
     MODEL_TENSOR.DFLASH_SELECTOR_NEXT:      "selector_successor",
     MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN:    "selector_hidden",
+    MODEL_TENSOR.BRIDGE_CODEBOOK:           "bridge_codebook",
+    MODEL_TENSOR.BRIDGE_READ:               "bridge_read",
+    MODEL_TENSOR.BRIDGE_EARLY_READ:         "bridge_early_read",
+    MODEL_TENSOR.BRIDGE_WRITE:              "bridge_write",
+    MODEL_TENSOR.BRIDGE_GATE:               "bridge_gate_w",
+    MODEL_TENSOR.BRIDGE_GATE_BIAS:          "bridge_gate_b",
+    MODEL_TENSOR.BRIDGE_PRED_GATE:          "bridge_pred_gate_w",
+    MODEL_TENSOR.BRIDGE_PREV:               "bridge_prev_w",
+    MODEL_TENSOR.BRIDGE_OUT:                "bridge_out_w",
     MODEL_TENSOR.D2T:                       "d2t",
 }
 
@@ -5438,6 +5457,16 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_SELECTOR_PREV,
         MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+        # optional DSpine code bridge
+        MODEL_TENSOR.BRIDGE_CODEBOOK,
+        MODEL_TENSOR.BRIDGE_READ,
+        MODEL_TENSOR.BRIDGE_EARLY_READ,
+        MODEL_TENSOR.BRIDGE_WRITE,
+        MODEL_TENSOR.BRIDGE_GATE,
+        MODEL_TENSOR.BRIDGE_GATE_BIAS,
+        MODEL_TENSOR.BRIDGE_PRED_GATE,
+        MODEL_TENSOR.BRIDGE_PREV,
+        MODEL_TENSOR.BRIDGE_OUT,
     ],
     MODEL_ARCH.MISTRAL4: [
         MODEL_TENSOR.TOKEN_EMBD,

@@ -730,6 +730,13 @@ class DFlashModel(Qwen3Model):
         if causal is not None:
             self.gguf_writer.add_causal_attention(bool(causal))
 
+        # dspine code bridge
+        bridge_cfg = dflash_config.get("selected_prefix_code_bridge")
+        if bridge_cfg is not None:
+            self.gguf_writer.add_uint32("dflash.bridge.code_size", int(bridge_cfg["code_size"]))
+            self.gguf_writer.add_uint32("dflash.bridge.rank", int(bridge_cfg["rank"]))
+            self.gguf_writer.add_float32("dflash.bridge.eps", float(bridge_cfg["eps"]))
+
         # M-RoPE target: the draft ropes on the temporal dim only, so write
         # degenerate sections [n_rot/2, 0, 0, 0]
         if self._target_uses_mrope():
@@ -745,6 +752,13 @@ class DFlashModel(Qwen3Model):
         rope = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
         return "mrope_section" in rope
 
+    _DSPINE_VERSION_SCALARS = (
+        "model.draft_block_causal_version",
+        "model.last_write_refine_version",
+        "model.selected_prefix_bridge.independent_write_version",
+        "model.selected_prefix_bridge.terminal_disabled_version",
+    )
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
@@ -752,6 +766,9 @@ class DFlashModel(Qwen3Model):
             name = "model." + name
         if "sink" in name and not name.endswith(".weight"):
             name += ".weight"
+        # dspine version scalars are metadata checks in the reference impl; drop them
+        if name in cls._DSPINE_VERSION_SCALARS:
+            return None
         return super().filter_tensors((name, gen))
 
     _ROPE_PERMUTE_SUFFIXES = (

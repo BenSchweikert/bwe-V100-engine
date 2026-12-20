@@ -468,6 +468,10 @@ llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
     return seq_pos[seq_id].empty() ? -1 : *seq_pos[seq_id].rbegin();
 }
 
+void llama_batch_allocr::set_fill(std::vector<int8_t> fill) {
+    this->fill = std::move(fill);
+}
+
 void llama_batch_allocr::split_reset() {
     out_ids.clear();
     tok_ids.clear();
@@ -507,6 +511,10 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         if (idxs.size() >= n_ubatch) {
             break;
         }
+
+        if (!fill.empty() && fill[cur_idx] != fill[idxs[0]]) {
+            break;
+        }
     }
 
     return ubatch_add(idxs, idxs.size(), false);
@@ -522,6 +530,9 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     std::vector<seq_set_t> cur_seq_set;
 
     llama_seq_id last_seq_id = -1;
+
+    int8_t fill_first = 0;
+    std::vector<seq_set_t> fill_skip;
 
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -542,6 +553,19 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         // accept only increasing sequence ids
         if (sequential) {
             add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
+        }
+
+        // the first unused token of a sequence set decides if the set can join the ubatch
+        if (add && !fill.empty()) {
+            if (std::find(fill_skip.begin(), fill_skip.end(), seq_set[i]) != fill_skip.end()) {
+                add = false;
+            } else if (cur_seq_set.empty()) {
+                fill_first = fill[i];
+            } else if (fill[i] != fill_first || fill_first >= 2) {
+                // a two-sweep part ubatch (code >= 2) holds one sequence (its sweep buffer; L-C's draft)
+                fill_skip.push_back(seq_set[i]);
+                add = false;
+            }
         }
 
         if (add) {
@@ -585,6 +609,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
                 can_expand = false;
                 break;
             }
+
+            if (!fill.empty() && fill[seq_set_map[cur_seq_set[s]][cur_idx[s]]] != fill_first) {
+                can_expand = false;
+                break;
+            }
         }
 
         if (!can_expand) {
@@ -614,7 +643,21 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         GGML_ASSERT(n_ubatch > n_keep_tail);
 
         auto n_remaining = [&](uint32_t s) {
-            return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);
+            const auto & seq_idxs = seq_set_map[cur_seq_set[s]];
+
+            uint32_t n = seq_idxs.size() - cur_idx[s];
+
+            // RidgeFill: a run of filled tokens never shares a ubatch with the next run, so the rule applies to
+            //   each run (a filled ubatch is never extended with exact-tail tokens)
+            if (!fill.empty()) {
+                uint32_t m = 0;
+                while (m < n && fill[seq_idxs[cur_idx[s] + m]] == fill_first) {
+                    ++m;
+                }
+                n = m;
+            }
+
+            return n;
         };
 
         // keep the longest prefix of seqs that satisfy the constraint, to preserve sequential seq ids
@@ -735,6 +778,7 @@ void llama_batch_allocr::clear() {
     seq_id    .clear();
     seq_id_unq.clear();
     output    .clear();
+    fill      .clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();

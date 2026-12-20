@@ -1423,6 +1423,42 @@ class TensorNameMap:
             "model.candidate_selector.hidden_projection",
         ),
 
+        MODEL_TENSOR.BRIDGE_CODEBOOK: (
+            "model.selected_prefix_bridge.codebook",
+        ),
+
+        MODEL_TENSOR.BRIDGE_READ: (
+            "model.selected_prefix_bridge.read_weight",
+        ),
+
+        MODEL_TENSOR.BRIDGE_EARLY_READ: (
+            "model.selected_prefix_bridge.early_read_weights",
+        ),
+
+        MODEL_TENSOR.BRIDGE_WRITE: (
+            "model.selected_prefix_bridge.feature_write_weights",
+        ),
+
+        MODEL_TENSOR.BRIDGE_GATE: (
+            "model.selected_prefix_bridge.gate.weight",
+        ),
+
+        MODEL_TENSOR.BRIDGE_GATE_BIAS: (
+            "model.selected_prefix_bridge.gate.bias",
+        ),
+
+        MODEL_TENSOR.BRIDGE_PRED_GATE: (
+            "model.selected_prefix_bridge.predecessor_gate.weight",
+        ),
+
+        MODEL_TENSOR.BRIDGE_PREV: (
+            "model.selected_prefix_bridge.prev.weight",
+        ),
+
+        MODEL_TENSOR.BRIDGE_OUT: (
+            "model.selected_prefix_bridge.out.weight",
+        ),
+
         MODEL_TENSOR.CLS: (
             "classifier",       # jina
             "classifier.dense", # roberta

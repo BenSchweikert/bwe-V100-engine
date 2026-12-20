@@ -352,6 +352,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_spark2_5(params);
         case LLM_ARCH_INKLING:
             return new llama_model_inkling(params);
+        case LLM_ARCH_INKLING2:
+            return new llama_model_inkling2(params);
+        case LLM_ARCH_INKLING2_LOOP:
+            return new llama_model_inkling2_loop(params);
         default:
             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
     }
@@ -2731,7 +2735,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     ggml_type type_idx = GGML_TYPE_F16;
                     // qwen4exp uses llama_memory_hybrid_idx; glm5next carries its indexer in llama_memory_hybrid
                     const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP);
-                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING) {
+                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING ||
+                        arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
                         // all layers have both an attention KV cache and a recurrent (conv) state
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
@@ -3325,6 +3330,26 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
 
+// [PR33695] DFlash2 drafts carry a selector (top-k > 0); DFlash1 drafts do not
+llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
+    return model->hparams.dflash_selector_top_k > 0
+        ? LLAMA_DFLASH_VARIANT_DFLASH2
+        : LLAMA_DFLASH_VARIANT_DFLASH;
+}
+
+// Inkling2 DSpark drafts carry an embedding-space Markov head; every other draft returns 0
+int32_t llama_model_dspark_context_rank(const llama_model * model) {
+    return (int32_t) model->hparams.dspark_context_rank;
+}
+
+// DSpine drafts carry no selector; their refinement tail re-ranks head_topk candidates per position
+int32_t llama_model_dspine_tail_top_k(const llama_model * model) {
+    if (model->bridge_codebook == nullptr || model->hparams.dflash_selector_top_k != 0) {
+        return 0;
+    }
+    return (int32_t) model->hparams.dflash_head_topk;
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }
@@ -3402,6 +3427,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_GLM5NEXT:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_INKLING:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values

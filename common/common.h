@@ -7,7 +7,9 @@
 #include "ggml-opt.h"
 #include "ggml.h"
 #include "llama.h"
+#include "../src/llama-ridgefill-sweep.h"
 
+#include <array>
 #include <list>
 #include <set>
 #include <sstream>
@@ -464,6 +466,13 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+struct common_ridgefill_lexical_params {
+    int32_t window_tokens = 64;
+    int32_t minimum_words = 4;
+    int32_t span_rows = 80;
+    int32_t maximum_occurrences = 2;
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -550,6 +559,34 @@ struct common_params {
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
+
+    std::string ridgefill_path;               // RidgeFill projector, empty: off
+    std::string ridgefill_mode       = "speed";
+    int32_t     ridgefill_tail       = 0;     // 0: projector default
+    float       ridgefill_tail_frac  = 0.0f;  // > 0: the tail grows with the prompt (fraction of it), floor ridgefill_tail
+    int32_t     ridgefill_tail_max   = 0;     // cap for the fractional tail, 0: no cap
+    int32_t     ridgefill_min_prompt = 8192;  // shorter prompts are not filled
+    float       ridgefill_share      = -1;    // negative: projector default
+    float       ridgefill_alpha      = -1;
+    int32_t     ridgefill_digits     = -1;
+    float       ridgefill_qattn_share = -1;
+    int32_t     ridgefill_qattn_window = 64;
+    bool        ridgefill_qattn_blind = false;
+    bool        ridgefill_special_exact = false;
+    bool        ridgefill_lexical = false;
+    int32_t     ridgefill_lexical_window = 64;
+    int32_t     ridgefill_lexical_min_words = 4;
+    int32_t     ridgefill_lexical_span_rows = 80;
+    int32_t     ridgefill_lexical_max_occurrences = 2;
+    int32_t     ridgefill_header_rows = 0;
+    std::string ridgefill_qattn_window_mode = "last";
+    int32_t ridgefill_qattn_turn_cap = 256;
+    int32_t ridgefill_s1_window = 0;
+    double ridgefill_s1_factor = 1.0;
+    bool ridgefill_vtail = false;
+    bool ridgefill_stream_projector = false;
+    bool ridgefill_trim_kv = true;
+    int32_t ridgefill_vtail_rows = 512;
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
@@ -710,6 +747,13 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    // [TAG_SLOT_AUTO] the permanent prefix snapshot in slot_save_path: a prompt prefix that repeats across sessions (a
+    // client's system prompt and tool definitions) is read once, kept in the file and in every slot's KV, and restored at
+    // every startup, so a request that starts with it prefills only its own tail
+    std::string slot_auto_name;             // the snapshot's file name in slot_save_path, empty: disabled
+    bool        slot_auto_restore = true;   // load the snapshot into every slot at startup
+    bool        slot_auto_save    = true;   // learn the shared prefix from the finished prompts
+    int32_t     slot_auto_min_prefix = 512; // the shortest prefix in tokens the learning keeps
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;
@@ -946,12 +990,14 @@ bool tty_can_use_colors();
 struct common_sampler;
 
 // note: defines the model, context, samplers, ets. lifetimes
+struct llama_ridgefill;
 struct common_init_result {
     common_init_result(common_params & params, bool model_only = false);
     ~common_init_result();
 
     llama_model * model();
     llama_context * context();
+    llama_ridgefill * ridgefill();
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
@@ -981,6 +1027,80 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
 // clear LoRA adapters from context, then apply new list of adapters
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora);
+
+// RidgeFill: the end of the filled positions of a prompt of n_prompt tokens, 0 if none is filled
+// n_tail > 0 overrides params.ridgefill_tail
+int32_t common_ridgefill_p_end(const common_params & params, int32_t n_prompt, int32_t n_tail = 0, const std::string & mode = "");
+bool common_ridgefill_mode_valid(const std::string & mode);
+void common_ridgefill_set_option(common_params & params, const std::string & option, const std::string & value);
+void common_ridgefill_resolve(common_params & params, const struct llama_ridgefill * rf);
+void common_ridgefill_validate_options(const common_params & params, const std::string & mode = "");
+void common_ridgefill_require_api_v2(const common_params & params, const std::string & mode = "");
+void common_ridgefill_validate_sweep(const common_params & params, int32_t n_prompt, int32_t n_prefix, int32_t selector_end, int32_t n_ubatch);
+// Class/digit/special/header base rows for quality modes; the sweep caller adds question-attention rows.
+std::vector<llama_pos> common_ridgefill_rows(const common_params & params, const struct llama_ridgefill * rf,
+        const llama_token * tokens, int32_t n_prefix, const std::string & mode = "");
+
+class common_json;
+
+struct common_ridgefill_lexical_anchor {
+    std::string word;
+    int32_t count = 0;
+};
+
+struct common_ridgefill_lexical_result {
+    common_ridgefill_lexical_params params;
+    int32_t window_begin = -1;
+    int32_t window_end = -1;
+    int32_t row_cap = 0;
+    int32_t candidates = 0;
+    bool capped = false;
+    int32_t clipped = 0;
+    int32_t oversize_skipped = 0;
+    std::vector<llama_pos> rows;
+    std::vector<std::array<int32_t, 2>> matches; // half-open matched cores
+    std::vector<std::array<int32_t, 2>> spans;   // admitted containing units
+    std::vector<std::vector<common_ridgefill_lexical_anchor>> anchors;
+};
+
+common_ridgefill_lexical_result common_ridgefill_lexical_rows(const llama_vocab * vocab,
+        const llama_token * tokens, int32_t n_prompt, int32_t n_prefix, int32_t selector_end = -1,
+        const common_ridgefill_lexical_params & params = {});
+
+struct common_ridgefill_report {
+    bool enabled = false;
+    bool projector_streamed = false;
+    int32_t n_prompt = 0;
+    int32_t n_prefix = 0;
+    int32_t n_exact_prefix = 0;
+    int32_t n_cached_exact_prefix = 0;
+    std::array<int32_t, 7> exact_by_source = {}; // class, digit, special, header, qattn, s1, lexical; disjoint
+    bool lexical_enabled = false;
+    common_ridgefill_lexical_result lexical;
+    double macs_exact = 0;
+    double macs_ridgefill = 0;
+    double macs_s1_fill = 0;
+    double macs_s1_probe = 0;
+    double macs_vtail = 0;
+    int32_t s1_begin = -1;
+    int32_t s1_end = -1;
+    uint64_t s1_probe_kv_pairs = 0;
+    int32_t vtail_rows = 0;
+
+    common_json to_json() const;
+};
+
+// Completed sweep work, including the dense query/key pairs actually evaluated by the probe.
+struct common_ridgefill_sweep_report {
+    int32_t s1_begin = -1;
+    int32_t s1_end = -1;
+    uint64_t s1_probe_kv_pairs = 0;
+    int32_t vtail_rows = 0;
+};
+
+common_ridgefill_report common_ridgefill_get_report(const llama_model * model, const llama_ridgefill * rf,
+        const common_params & params, const llama_token * tokens, int32_t n_prompt, int32_t n_prefix,
+        const std::vector<llama_pos> & rows, const std::string & mode, int32_t window_begin = -1, int32_t window_end = -1, int32_t filled_begin = 0, int32_t filled_end = -1, const common_ridgefill_sweep_report * sweep = nullptr, const common_ridgefill_lexical_result * lexical = nullptr);
 
 // model endpoint from env
 std::string common_get_model_endpoint();

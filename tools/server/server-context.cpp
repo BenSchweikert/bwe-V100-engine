@@ -1,5 +1,6 @@
 #include "server-context.h"
 #include "ggml-rtimer.h"
+#include "server-ridgefill-sweep.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -12,6 +13,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: RidgeFill
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -115,6 +117,20 @@ enum slot_state {
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
 };
+
+// [Q4_VISION_MTP] A Qwen4 (qwen4exp) MTP draft cannot be fed an image-embedding batch: the
+// chunk decode runs at the prompt's positions and the draft's QSA input scan then asserts
+// ("qsa: cell position runs past the cell window", llama-memory-hybrid-idx.cpp:763).
+// So media chunks are never handed to the drafter, and a slot whose prompt carries media
+// drafts nothing. Text-only requests keep MTP. LLAMA_SPEC_SKIP_ON_MEDIA=0 restores the
+// old (crashing) behaviour.
+static bool spec_skip_media() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SPEC_SKIP_ON_MEDIA");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
 
 struct server_slot; // forward declaration
 
@@ -249,6 +265,21 @@ struct server_batch {
 struct server_slot {
     int id;
 
+    // [TAG_SLOT_AUTO] the prompt in front of this slot came from a snapshot: its memory holds the whole prefix, so the
+    // SWA path must not take it for a slid window and throw it away
+    bool auto_base = false;
+
+    // [TAG_SLOT_AUTO] the task a state was already written for: one per request
+    int auto_capture_task = -1;
+
+    // [TAG_SLOT_AUTO] the prompt position where the fill breaks, so a state can be taken exactly there: the point this
+    // prompt parted ways with the last one is where the next session starts from
+    int64_t auto_stop_at = -1;
+
+    // [TAG_SLOT_AUTO] this request lays the grid down: decided once, when its prompt arrives, because taking the strides
+    // moves the state set forward while the prefill runs
+    bool auto_bootstrap = false;
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -355,11 +386,14 @@ struct server_slot {
 
     server_prompt prompt;
 
+    std::unique_ptr<server_ridgefill_sweep> ridgefill_sweep;
+    server_ridgefill_sweep_params ridgefill_sweep_params;
+
     // next: the prompt about to replace this slot's (nullptr: none). Checkpoints that cover tokens past its common prefix
     // with the slot's prompt are of no further use to the slot, so they are moved into the cache entry rather than copied
     // (a 27B hybrid checkpoint is ~150 MiB; two copies were most of a ~300 ms save); the rest are copied
     bool prompt_save(server_prompt_cache & prompt_cache, const server_tokens * next = nullptr) {
-        if (prompt.tokens.size() == 0) {
+        if (ridgefill_sweep || prompt.tokens.size() == 0) {
             return false;
         }
         // [TAG_CACHE_HOSTMEM] a short conversation is not saved: its re-read takes a few seconds, its save ~150 ms of the
@@ -577,6 +611,10 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        if (ridgefill_sweep) {
+            ridgefill_sweep->cancel(ctx_tgt, id);
+            ridgefill_sweep.reset();
+        }
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
@@ -695,6 +733,9 @@ struct server_slot {
     int32_t n_gen_last = 0;
 
     void reset() {
+        if (ridgefill_sweep) {
+            prompt_clear();
+        }
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
@@ -829,6 +870,13 @@ struct server_slot {
             return 0;
         }
 
+        // [Q4_VISION_MTP] a prompt that carries images drafts nothing: the MTP draft does not
+        // follow the multimodal chunk decode (see spec_skip_media), so its state would lag the
+        // target's. Text-only requests in the same slot keep drafting.
+        if (spec_skip_media() && prompt.tokens.has_media()) {
+            return 0;
+        }
+
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
@@ -894,7 +942,7 @@ struct server_slot {
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
-            if (task->is_child()) {
+            if (ridgefill_sweep || task->is_child()) {
                 prompt_clear();
             }
 
@@ -1123,7 +1171,8 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
         if (mbatch) {
             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
             if (embd) {
-                void * cb_data = slot.spec;
+                // [Q4_VISION_MTP] image embeddings never reach the drafter, see spec_skip_media()
+                void * cb_data = spec_skip_media() ? nullptr : slot.spec;
                 static auto cb = [](llama_batch batch, void * user_data) {
                     common_speculative * spec = static_cast<common_speculative *>(user_data);
                     if (!common_speculative_process(spec, batch)) {
@@ -1516,6 +1565,7 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+    uint64_t ridgefill_iteration = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1541,6 +1591,12 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        for (auto & slot : slots) {
+            if (slot.ridgefill_sweep) {
+                slot.prompt_clear();
+            }
+        }
+
         if (pipe_batch.token) {
             llama_batch_free(pipe_batch);
             pipe_batch = {};
@@ -1615,6 +1671,503 @@ private:
             });
         }
         return true;
+    }
+
+    // [TAG_SLOT_AUTO] the permanent prompt head (--slot-auto-name): what a client sends before its first user turn - a
+    // VSCode Copilot agent prompt is ~41k tokens of instructions, environment, tool definitions and skill list. Where two
+    // such prompts part ways is NOT near their end: the workspace path and the session's own blocks sit in the middle, and
+    // a recurrent target accepts a cached prefix only at its exact last token. So the head is kept as a CHAIN of states:
+    // one every slot_auto_stride tokens of the first prompt, plus one at its first user turn and one at the boundary of the
+    // previous prompt's divergence. A new prompt then starts from the longest of them that it still begins with - the
+    // longest common prefix any pair of prompts has
+    struct slot_auto_variant {
+        std::string  file;
+        llama_tokens tokens;
+        uint64_t     used = 0;
+    };
+    struct slot_auto_state {
+        std::string stem; // a variant's file is stem.<n>
+        std::vector<slot_auto_variant> v;
+        uint64_t    tick   = 0;
+        int64_t     lcp    = 0;  // the last request's common prefix with the best variant: where the next one is taken
+        size_t      best   = 0;  // the length of the state that request began with
+        int32_t     max    = 0;
+        bool        loaded = false;
+    } slot_auto;
+
+    static constexpr uint32_t SLOT_AUTO_VERSION = 4;
+    static constexpr int64_t  SLOT_AUTO_STRIDE  = 8192;
+    static constexpr int64_t  SLOT_AUTO_STEP    = 2048; // the least gain a state has to bring to be written
+
+    static size_t slot_auto_lcp(const llama_tokens & a, const llama_tokens & b) {
+        const size_t n = std::min(a.size(), b.size());
+        size_t i = 0;
+        while (i < n && a[i] == b[i]) {
+            ++i;
+        }
+        return i;
+    }
+
+    // the position of the client's first user turn in the rendered prompt (-1: none)
+    static int64_t slot_auto_user_start(const server_task & task) {
+        const int64_t n = (int64_t) task.tokens.size();
+        for (const auto & sp : task.params.message_spans.spans) {
+            if (sp.role == COMMON_CHAT_ROLE_USER && (int64_t) sp.pos > 0 && (int64_t) sp.pos < n) {
+                return (int64_t) sp.pos;
+            }
+        }
+        return -1;
+    }
+
+    // a variant file: header, the prompt tokens it covers, the target's state, the drafter's carry
+    bool slot_auto_read(const std::string & file, llama_tokens * toks,
+                        std::vector<uint8_t> * state, std::vector<uint8_t> * spec) const {
+        std::ifstream f(file, std::ios::binary);
+        if (!f) {
+            return false;
+        }
+        char     magic[8] = {};
+        uint32_t version  = 0;
+        int64_t  n_tokens = 0;
+        uint64_t n_state  = 0;
+        uint64_t n_spec   = 0;
+        f.read(magic, sizeof(magic));
+        f.read((char *) &version,  sizeof(version));
+        f.read((char *) &n_tokens, sizeof(n_tokens));
+        f.read((char *) &n_state,  sizeof(n_state));
+        f.read((char *) &n_spec,   sizeof(n_spec));
+        if (!f || memcmp(magic, "BWEPFX04", 8) != 0 || version != SLOT_AUTO_VERSION ||
+                n_tokens <= 0 || n_tokens > ((int64_t) 1 << 24) || n_state == 0) {
+            return false;
+        }
+        if (toks != nullptr) {
+            toks->resize((size_t) n_tokens);
+            f.read((char *) toks->data(), (std::streamsize) (sizeof(llama_token) * n_tokens));
+            if (!f) {
+                return false;
+            }
+        } else {
+            f.seekg((std::streamoff) (sizeof(llama_token) * n_tokens), std::ios::cur);
+        }
+        if (state != nullptr) {
+            state->resize((size_t) n_state);
+            f.read((char *) state->data(), (std::streamsize) n_state);
+            if (!f) {
+                return false;
+            }
+        } else {
+            f.seekg((std::streamoff) n_state, std::ios::cur);
+        }
+        if (spec != nullptr) {
+            spec->resize((size_t) n_spec);
+            if (n_spec > 0) {
+                f.read((char *) spec->data(), (std::streamsize) n_spec);
+                if (!f) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // the states on disk, oldest first
+    void slot_auto_scan() {
+        slot_auto.v.clear();
+        std::error_code ec;
+        std::filesystem::directory_iterator it(params_base.slot_save_path, ec);
+        if (ec) {
+            return;
+        }
+        const std::string base = std::filesystem::path(slot_auto.stem).filename().string();
+        for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (ec) {
+                break;
+            }
+            const std::string name = it->path().filename().string();
+            if (name.size() <= base.size() + 1 || name.compare(0, base.size(), base) != 0 || name[base.size()] != '.') {
+                continue;
+            }
+            const std::string suffix = name.substr(base.size() + 1);
+            bool digits = !suffix.empty();
+            for (const char c : suffix) {
+                digits = digits && c >= '0' && c <= '9';
+            }
+            if (!digits) {
+                continue;
+            }
+            slot_auto_variant var;
+            var.file = it->path().string();
+            if (!slot_auto_read(var.file, &var.tokens, nullptr, nullptr)) {
+                SRV_WRN("prefix snapshot: %s is not a state of this build - ignored\n", var.file.c_str());
+                continue;
+            }
+            const auto t = std::filesystem::last_write_time(it->path(), ec);
+            var.used = ec ? 0 : (uint64_t) t.time_since_epoch().count();
+            slot_auto.v.push_back(std::move(var));
+        }
+        std::sort(slot_auto.v.begin(), slot_auto.v.end(),
+                [](const slot_auto_variant & a, const slot_auto_variant & b) { return a.used < b.used; });
+        slot_auto.tick = slot_auto.v.empty() ? 0 : slot_auto.v.back().used;
+    }
+
+    // whether a state of this length is held (whatever its content)
+    bool slot_auto_has_size(size_t n) const {
+        for (const auto & var : slot_auto.v) {
+            if (var.tokens.size() == n) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // a state for these tokens, unless one is held already (the same boundary of the same head)
+    int slot_auto_find(const llama_tokens & toks) const {
+        for (size_t i = 0; i < slot_auto.v.size(); ++i) {
+            if (slot_auto.v[i].tokens.size() == toks.size() && slot_auto_lcp(slot_auto.v[i].tokens, toks) == toks.size()) {
+                return (int) i;
+            }
+        }
+        return -1;
+    }
+
+    bool slot_auto_write(const llama_tokens & toks, const std::vector<uint8_t> & state, const std::vector<uint8_t> & spec) {
+        const int have = slot_auto_find(toks);
+        if (have >= 0) {
+            slot_auto.v[have].used = ++slot_auto.tick;
+            return true; // the same boundary of the same head: the state is one token prefix either way
+        }
+        // the least recently used state goes when the set is full (the largest of a chain is the last to be reached)
+        while (slot_auto.max > 0 && (int32_t) slot_auto.v.size() >= slot_auto.max) {
+            size_t drop = 0;
+            for (size_t i = 1; i < slot_auto.v.size(); ++i) {
+                if (slot_auto.v[i].used < slot_auto.v[drop].used) {
+                    drop = i;
+                }
+            }
+            std::error_code ec;
+            SRV_INF("prefix snapshot: dropping the least recently used state (%zu tokens)\n", slot_auto.v[drop].tokens.size());
+            std::filesystem::remove(slot_auto.v[drop].file, ec);
+            slot_auto.v.erase(slot_auto.v.begin() + (std::ptrdiff_t) drop);
+        }
+
+        std::error_code ec;
+        const std::string file = slot_auto.stem + "." + std::to_string(++slot_auto.tick);
+        const std::string tmp  = file + ".tmp";
+
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            SRV_WRN("prefix snapshot: cannot write %s\n", tmp.c_str());
+            return false;
+        }
+        const char     magic[8] = { 'B', 'W', 'E', 'P', 'F', 'X', '0', '4' };
+        const uint32_t version  = SLOT_AUTO_VERSION;
+        const int64_t  n_tokens = (int64_t) toks.size();
+        const uint64_t n_state  = state.size();
+        const uint64_t n_spec   = spec.size();
+        f.write(magic, sizeof(magic));
+        f.write((const char *) &version,  sizeof(version));
+        f.write((const char *) &n_tokens, sizeof(n_tokens));
+        f.write((const char *) &n_state,  sizeof(n_state));
+        f.write((const char *) &n_spec,   sizeof(n_spec));
+        f.write((const char *) toks.data(),  (std::streamsize) (sizeof(llama_token) * n_tokens));
+        f.write((const char *) state.data(), (std::streamsize) n_state);
+        f.write((const char *) spec.data(),  (std::streamsize) n_spec);
+        f.close();
+        std::filesystem::rename(tmp, file, ec);
+        if (ec) {
+            SRV_WRN("prefix snapshot: cannot rename %s: %s\n", tmp.c_str(), ec.message().c_str());
+            return false;
+        }
+
+        slot_auto_variant var;
+        var.file   = file;
+        var.tokens = toks;
+        var.used   = slot_auto.tick;
+        slot_auto.v.push_back(std::move(var));
+
+        SRV_INF("prefix snapshot: took a %zu-token state (%.1f MiB, %zu states) - a prompt that starts with it prefills "
+                "only its own tail\n", toks.size(), n_state / 1024.0 / 1024.0, slot_auto.v.size());
+        return true;
+    }
+
+    // the longest state the prompt still begins with, -1 when none is
+    int slot_auto_match(const llama_tokens & cur, size_t * lcp_out = nullptr) const {
+        int    best   = -1;
+        size_t best_n = 0;
+        size_t lcp_max = 0;
+        for (size_t i = 0; i < slot_auto.v.size(); ++i) {
+            const llama_tokens & t = slot_auto.v[i].tokens;
+            const size_t lcp = slot_auto_lcp(t, cur);
+            lcp_max = std::max(lcp_max, lcp);
+            if (t.size() <= best_n || t.size() > lcp) {
+                continue;
+            }
+            best   = (int) i;
+            best_n = t.size();
+        }
+        if (lcp_out != nullptr) {
+            *lcp_out = lcp_max;
+        }
+        return best;
+    }
+
+    bool slot_auto_holds(const server_slot & slot, const llama_tokens & toks) const {
+        if (slot.prompt.tokens.empty() || (int64_t) toks.size() > slot.n_ctx) {
+            return false;
+        }
+        const llama_tokens have = slot.prompt.tokens.get_text_tokens();
+        return have.size() == toks.size() && slot_auto_lcp(toks, have) == have.size() &&
+            llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) >= (llama_pos) toks.size() - 1;
+    }
+
+    // the slot carries a state of the snapshot (or nothing): not a conversation of its own
+    bool slot_auto_is_state(const server_slot & slot) const {
+        if (slot.prompt.tokens.empty()) {
+            return true;
+        }
+        const llama_tokens have = slot.prompt.tokens.get_text_tokens();
+        for (const auto & var : slot_auto.v) {
+            if (have.size() == var.tokens.size() && slot_auto_lcp(var.tokens, have) == have.size()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // puts a state into the slot
+    bool slot_auto_restore_into(server_slot & slot, size_t idx) {
+        const llama_tokens & toks = slot_auto.v[idx].tokens;
+        if (toks.empty() || (int64_t) toks.size() >= slot.n_ctx) {
+            return false;
+        }
+        std::vector<uint8_t> state;
+        std::vector<uint8_t> carry;
+        if (!slot_auto_read(slot_auto.v[idx].file, nullptr, &state, &carry)) {
+            SRV_WRN("prefix snapshot: %s cannot be read\n", slot_auto.v[idx].file.c_str());
+            return false;
+        }
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
+        const size_t n_set = llama_state_seq_set_data(ctx_tgt, state.data(), state.size(), slot.id);
+        if (n_set != state.size()) {
+            SRV_WRN("prefix snapshot: slot %d: the state of %s does not load (%zu of %zu bytes)\n",
+                    slot.id, slot_auto.v[idx].file.c_str(), n_set, state.size());
+            // a partial state under these tokens would abort the next seq_rm: the slot starts empty instead
+            slot.prompt.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+            return false;
+        }
+        if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) < (llama_pos) toks.size() - 1) {
+            SRV_WRN("prefix snapshot: slot %d: the restored state ends before its tokens (pos_max = %d, %zu tokens)\n",
+                    slot.id, (int) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id), toks.size());
+            slot.prompt.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+            return false;
+        }
+        if (spec && !carry.empty()) {
+            common_speculative_set_state(spec.get(), slot.id, carry);
+        }
+        slot.prompt.clear();
+        slot.prompt.tokens = server_tokens(toks, mctx != nullptr);
+        slot.auto_base = true;
+        slot_auto.v[idx].used = ++slot_auto.tick;
+        SLT_INF(slot, "read the %zu-token state into the slot (%.1f MiB)\n", toks.size(), state.size() / 1024.0 / 1024.0);
+        return true;
+    }
+
+    // takes the state at n_start, where the memory holds exactly the prompt's first n_start tokens
+    void slot_auto_capture(server_slot & slot, int64_t n_start) {
+        if (!slot.task || slot.task->tokens.has_media() || n_start <= 0) {
+            return;
+        }
+        slot.auto_capture_task = slot.task->id;
+        const size_t sz = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (sz == 0) {
+            SRV_WRN("prefix snapshot: the state of slot %d has no size\n", slot.id);
+            return;
+        }
+        std::vector<uint8_t> state(sz);
+        if (llama_state_seq_get_data_ext(ctx_tgt, state.data(), sz, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != sz) {
+            SRV_WRN("prefix snapshot: the state of slot %d does not copy\n", slot.id);
+            return;
+        }
+        std::vector<uint8_t> carry;
+        if (common_speculative_state_valid(spec.get(), slot.id, slot.prompt.tokens.pos_next(n_start))) {
+            common_speculative_get_state(spec.get(), slot.id, carry);
+        }
+
+        const llama_tokens all = slot.task->tokens.get_text_tokens();
+        const llama_tokens toks(all.begin(), all.begin() + (size_t) n_start);
+        if (slot_auto_write(toks, state, carry)) {
+            slot_auto.best = std::max(slot_auto.best, toks.size());
+        }
+    }
+
+    // the prefill reaches n_start with n_cur tokens of this batch: take the states of the head here
+    void slot_auto_offer(server_slot & slot, int64_t n_start, int64_t n_cur) {
+        if (slot_auto.stem.empty() || !slot_auto.loaded || n_cur <= 0 || n_start <= 0) {
+            return;
+        }
+        if (!params_base.slot_auto_save || !slot.task || slot.task->is_child() || slot.task->tokens.has_media()) {
+            return;
+        }
+        const int64_t n_user = slot_auto_user_start(*slot.task);
+        const int64_t n_min  = std::max<int64_t>(1, params_base.slot_auto_min_prefix);
+        if (n_user < n_min || n_start > n_user) {
+            return; // only the head is kept, and only where it is long enough to pay
+        }
+
+        const llama_tokens cur = slot.task->tokens.get_text_tokens();
+
+        // a state is a 1.5 GB copy out of the device and onto the disk, so it is taken only where it buys a real step:
+        //  - the grid (every stride, and the head's end) for a prompt whose head end no state covers yet: the first
+        //    request of a seat pays it once, and every later request starts from the best of them,
+        //  - after that only where the last prompt parted ways, when that is SLOT_AUTO_STEP past the best state, and at
+        //    most one per request
+        const bool bootstrap = slot.auto_bootstrap;
+        if (!bootstrap && slot.auto_capture_task == slot.task->id) {
+            return;
+        }
+        if (bootstrap && slot.auto_stop_at == n_start && n_start != n_user) {
+            slot.auto_stop_at = -1; // no break while the grid is being laid down
+        }
+        const bool at_stride = bootstrap && n_start % SLOT_AUTO_STRIDE == 0 && !slot_auto_has_size((size_t) n_start);
+        const bool at_end    = bootstrap && n_start == n_user;
+        const bool at_lcp    = slot_auto.lcp > 0 && n_start <= slot_auto.lcp && slot_auto.lcp < n_start + n_cur &&
+            slot_auto.lcp >= (int64_t) slot_auto.best + SLOT_AUTO_STEP;
+        if (!at_end && !at_stride && !at_lcp) {
+            return;
+        }
+        if (n_start < n_min) {
+            return;
+        }
+
+        llama_tokens toks(cur.begin(), cur.begin() + (size_t) n_start);
+        if (slot_auto_find(toks) >= 0) {
+            return; // this boundary is held
+        }
+        if (at_end && slot_auto.v.empty()) {
+            SRV_INF("prefix snapshot: nothing known yet - taking the head of this prompt (%" PRId64 " tokens)\n", n_start);
+        }
+        slot_auto_capture(slot, n_start);
+    }
+
+    // a request arrives: if its prompt begins with a state, the slot starts from it
+    void slot_auto_adopt(server_slot & slot, const server_tokens & task_tokens) {
+        if (slot_auto.stem.empty() || !slot_auto.loaded || task_tokens.has_media()) {
+            return;
+        }
+        const llama_tokens cur = task_tokens.get_text_tokens();
+        if (cur.empty()) {
+            return;
+        }
+        size_t lcp = 0;
+        const int idx = slot_auto_match(cur, &lcp);
+        slot.auto_bootstrap = slot_auto.v.empty() || slot_auto.best < cur.size() / 2;
+
+        const int64_t lcp_prev = slot_auto.lcp;
+        slot_auto.lcp  = (int64_t) lcp;
+        slot_auto.best = idx < 0 ? 0 : slot_auto.v[idx].tokens.size();
+
+        // the fill breaks where this prompt parted ways with the previous one, so a state can be taken exactly there -
+        // that is the position the next session of this shape starts from. Where the two prompts agree is the LOWER of
+        // the two boundaries: a client block that varies inside itself (a timestamp) moves the divergence a few tokens
+        // from session to session, and the first of them is the one every later session still begins with
+        int64_t stop = slot_auto.lcp;
+        if (lcp_prev > 0 && lcp_prev < stop) {
+            stop = lcp_prev;
+        }
+        if (stop > 0 && stop >= (int64_t) slot_auto.best + SLOT_AUTO_STEP && stop < (int64_t) cur.size()) {
+            slot.auto_stop_at = stop;
+        }
+        if (idx < 0) {
+            SRV_INF("prefix snapshot: no state covers this prompt (it shares %zu tokens with the closest of %zu)\n",
+                    lcp, slot_auto.v.size());
+            return;
+        }
+        const llama_tokens & toks = slot_auto.v[idx].tokens;
+        slot_auto.v[idx].used = ++slot_auto.tick;
+
+        if (!params_base.slot_auto_restore) {
+            return; // off
+        }
+        if (slot_auto_holds(slot, toks)) {
+            return; // the slot already carries it
+        }
+        // the slot's tokens are not backed by its memory: a partial seq_rm of the hybrid target would abort
+        if (!slot.prompt.tokens.empty() &&
+                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) < (llama_pos) slot.prompt.tokens.size() - 1) {
+            slot.prompt.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+        }
+        // a slot prefix that only partly matches this prompt is worth less than the state: the drafter's carry belongs
+        // to the slot's own end, so a hybrid target reads such a prefix from the start anyway (see the speculative
+        // state guard in pre_decode). Only a prompt that begins with all of the slot's tokens beats the state
+        if (!slot.prompt.tokens.empty()) {
+            const llama_tokens have = slot.prompt.tokens.get_text_tokens();
+            if (have.size() >= toks.size() && slot_auto_lcp(have, cur) == have.size()) {
+                return;
+            }
+        }
+        slot_auto_restore_into(slot, (size_t) idx);
+    }
+
+    // startup: states into the slots, so the first request of a session hits one
+    void slot_auto_restore_slots() {
+        slot_auto.max = std::max<int32_t>(12, params_base.n_parallel * 3);
+        if (params_base.slot_auto_name.empty()) {
+            return;
+        }
+        if (params_base.slot_save_path.empty()) {
+            SRV_WRN("%s", "--slot-auto-name needs --slot-save-path: the prefix snapshot is off\n");
+            return;
+        }
+        slot_auto.stem   = params_base.slot_save_path + params_base.slot_auto_name;
+        slot_auto.loaded = true;
+        slot_auto_scan();
+
+        if (slot_auto.v.empty()) {
+            SRV_INF("prefix snapshot: no state yet in %s.<n> - the first session of each workspace takes one\n",
+                    slot_auto.stem.c_str());
+            return;
+        }
+        for (const auto & slot : slots) {
+            if (!slot.prompt.tokens.empty()) {
+                SRV_INF("%s", "prefix snapshot: a slot holds a prompt already, not restored\n");
+                return;
+            }
+        }
+        if (!params_base.slot_auto_restore) {
+            SRV_INF("prefix snapshot: %zu states known, not restored (--no-slot-auto-restore)\n", slot_auto.v.size());
+            return;
+        }
+
+        // the maximal states (a chain's longest) of the most recent heads, newest first
+        std::vector<size_t> cand;
+        for (size_t i = 0; i < slot_auto.v.size(); ++i) {
+            const llama_tokens & t = slot_auto.v[i].tokens;
+            bool maximal = true;
+            for (size_t j = 0; j < slot_auto.v.size() && maximal; ++j) {
+                if (j != i && slot_auto.v[j].tokens.size() > t.size() &&
+                        slot_auto_lcp(slot_auto.v[j].tokens, t) == t.size()) {
+                    maximal = false;
+                }
+            }
+            if (maximal) {
+                cand.push_back(i);
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [this](size_t a, size_t b) { return slot_auto.v[a].used > slot_auto.v[b].used; });
+
+        const int64_t t_start = ggml_time_us();
+        size_t n_restored = 0;
+        for (size_t k = 0; k < cand.size() && k < slots.size(); ++k) {
+            if (slot_auto_restore_into(slots[k], cand[k])) {
+                ++n_restored;
+            }
+        }
+        SRV_INF("prefix snapshot: %zu of %zu states restored into %zu slots in %.0f ms - a prompt that starts with one of "
+                "them prefills only its own tail\n",
+                n_restored, slot_auto.v.size(), slots.size(), (ggml_time_us() - t_start) / 1000.0);
     }
 
     // load the model and initialize llama_context
@@ -2016,6 +2569,9 @@ private:
 
             slot.reset();
         }
+
+        // [TAG_SLOT_AUTO] the permanent prefix: every slot starts with it
+        slot_auto_restore_slots();
 
         {
             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
@@ -2653,6 +3209,10 @@ private:
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
             return false;
         }
+
+        // [TAG_SLOT_AUTO] the slot holds nothing and the prompt starts with the permanent prefix: the cells come from
+        // the snapshot, no prefill
+        slot_auto_adopt(slot, task.tokens);
 
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
@@ -3606,6 +4166,11 @@ private:
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    if (slot->prompt.n_filled > 0) {
+                        send_error(task, "Unable to save slot: it holds approximate RidgeFill rows", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
 
@@ -4771,7 +5336,15 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            if (!params_base.ridgefill_path.empty()) {
+                for (int32_t i = off; i < off + n_tokens; ++i) {
+                    if (slots[batch.tokens[i].id_slot].ridgefill_sweep) {
+                        n_tokens = i == off ? 1 : i - off;
+                        break; // a final LATE output row must be submitted alone
+                    }
+                }
+            }
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -5447,6 +6020,112 @@ private:
         batch_tu.clear();
     }
 
+    void ridgefill_report_prompt(server_slot & slot, int32_t prefix, const std::vector<llama_pos> & rows,
+            int32_t window_begin = -1, int32_t window_end = -1) {
+        common_params selection = params_base;
+        const auto & tparams = slot.task->params;
+        selection.ridgefill_s1_window = tparams.ridgefill_s1_window;
+        selection.ridgefill_s1_factor = tparams.ridgefill_s1_factor;
+        selection.ridgefill_vtail = tparams.ridgefill_vtail;
+        selection.ridgefill_vtail_rows = tparams.ridgefill_vtail_rows;
+        selection.ridgefill_share = tparams.ridgefill_share;
+        selection.ridgefill_special_exact = tparams.ridgefill_special_exact;
+        selection.ridgefill_lexical = tparams.ridgefill_lexical;
+        selection.ridgefill_lexical_window = tparams.ridgefill_lexical_window;
+        selection.ridgefill_lexical_min_words = tparams.ridgefill_lexical_min_words;
+        selection.ridgefill_lexical_span_rows = tparams.ridgefill_lexical_span_rows;
+        selection.ridgefill_lexical_max_occurrences = tparams.ridgefill_lexical_max_occurrences;
+        selection.ridgefill_header_rows = tparams.ridgefill_header_rows;
+        selection.ridgefill_qattn_window_mode = tparams.ridgefill_qattn_window_mode;
+        selection.ridgefill_qattn_turn_cap = tparams.ridgefill_qattn_turn_cap;
+        common_ridgefill_sweep_report completed;
+        const bool extra_work = slot.ridgefill_sweep && (slot.ridgefill_sweep_params.s1 || slot.ridgefill_sweep_params.vtail);
+        if (extra_work) {
+            const auto & cost = slot.ridgefill_sweep->get_cost();
+            if (slot.ridgefill_sweep_params.s1) {
+                completed.s1_begin = slot.ridgefill_sweep->window_end() - slot.ridgefill_sweep_params.s1_window;
+                completed.s1_end = slot.ridgefill_sweep->window_end();
+                completed.s1_probe_kv_pairs = cost.s1_probe_kv_pairs;
+            }
+            completed.vtail_rows = cost.vtail_rows;
+        }
+        // the fill region this report describes is bounded by the prefix it is given: a call that reports "nothing
+        // filled" passes a prefix of 0, and the slot's own fill start may still point past that (it is set from a
+        // cache hit whose prompt bookkeeping had been cleared, `cache_idle_slots` with kv_unified does that)
+        const int32_t filled_end   = std::min(prefix, slot.prompt.n_filled);
+        const int32_t filled_begin = std::min(slot.prompt.ridgefill_fill_start, filled_end);
+        if (slot.prompt.ridgefill_fill_start > filled_end) {
+            SLT_WRN(slot, "RidgeFill: the fill start %d is past the reported prefix %d, reporting [0, %d)\n",
+                    slot.prompt.ridgefill_fill_start, prefix, filled_end);
+        }
+        slot.stats.ridgefill = common_ridgefill_get_report(model_tgt, llama_init->ridgefill(), selection,
+                slot.task->tokens.get_tokens().data(), slot.task->n_tokens(), prefix, rows,
+                tparams.ridgefill ? tparams.ridgefill_mode : "off", window_begin, window_end,
+                filled_begin, filled_end, extra_work ? &completed : nullptr, slot.ridgefill_sweep ? &slot.ridgefill_sweep->get_lexical() : nullptr);
+    }
+
+    bool ridgefill_sweep_prompt(server_slot & slot, int32_t & budget, int32_t capacity) {
+        auto step_params = slot.ridgefill_sweep_params;
+        step_params.n_batch = std::min(step_params.n_batch, capacity);
+        auto result = server_ridgefill_sweep_result::pending;
+        const int32_t initial_budget = budget;
+        const char * initial_phase = slot.ridgefill_sweep->phase_name();
+        const int64_t started = ggml_time_us();
+        int32_t steps = 0, physical_rows = 0;
+        while (budget > 0) {
+            int32_t charged;
+            try {
+                charged = slot.ridgefill_sweep->next_work(ctx_tgt, slot.id, step_params, capacity);
+                if (charged > budget) { break; }
+                const char * phase = slot.ridgefill_sweep->phase_name();
+                const int32_t cursor = slot.ridgefill_sweep->cursor();
+                const int32_t before = std::min(slot.ridgefill_sweep->lower_progress(), slot.task->n_tokens() - 1);
+                metrics_pre_decode();
+                queue_tasks.yield_to_queue([&]() {
+                    result = server_ridgefill_sweep_step(*slot.ridgefill_sweep, ctx_tgt, slot.id,
+                            slot.task->tokens.get_tokens().data(), slot.prompt.ridgefill_rows, step_params);
+                });
+                const int32_t after = std::min(slot.ridgefill_sweep->lower_progress(), slot.task->n_tokens() - 1);
+                metrics_queue_prompt(after - before);
+                slot.stats.n_prompt_processed += after - before;
+                slot.stats.update_prompt_last();
+                budget -= charged;
+                ++steps;
+                physical_rows += slot.ridgefill_sweep->step_tokens();
+                if (result != server_ridgefill_sweep_result::pending && result != server_ridgefill_sweep_result::ready) {
+                    throw std::runtime_error("RidgeFill: unexpected non-deferred sweep result");
+                }
+                SLT_DBG(slot, "RidgeFill step iteration=%" PRIu64 " phase=%s cursor=%d next=%s cursor_next=%d rows=%d charged=%d remaining=%d\n",
+                        ridgefill_iteration, phase, cursor, slot.ridgefill_sweep->phase_name(), slot.ridgefill_sweep->cursor(),
+                        slot.ridgefill_sweep->step_tokens(), charged, budget);
+                if (result == server_ridgefill_sweep_result::ready) { break; }
+            } catch (const std::exception & error) {
+                send_error(slot, error.what(), ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+        }
+        if (steps > 0) {
+            SLT_INF(slot, "RidgeFill chunk iteration=%" PRIu64 " steps=%d rows=%d charged=%d remaining=%d phase=%s next=%s elapsed_ms=%.3f\n",
+                    ridgefill_iteration, steps, physical_rows, initial_budget - budget, budget, initial_phase,
+                    slot.ridgefill_sweep->phase_name(), 1e-3 * (ggml_time_us() - started));
+        }
+        if (result != server_ridgefill_sweep_result::ready) {
+            if (slot.task->params.stream && slot.task->params.return_progress) { send_partial_response(slot, {}, true); }
+            return false;
+        }
+
+        slot.prompt.ridgefill_rows = slot.ridgefill_sweep->get_rows();
+        const bool question_mass = slot.ridgefill_sweep_params.qattn_share > 0;
+        ridgefill_report_prompt(slot, slot.ridgefill_sweep_params.n_prefix, slot.prompt.ridgefill_rows,
+                question_mass ? slot.ridgefill_sweep->window_begin() : -1, question_mass ? slot.ridgefill_sweep->window_end() : -1);
+        while (slot.prompt.n_tokens() < slot.task->n_tokens() - 1) {
+            slot.prompt.tokens.push_back(slot.task->tokens[slot.prompt.n_tokens()]);
+        }
+        SLT_INF(slot, "RidgeFill: question sweep complete, exact prefix rows %zu, final token deferred\n", slot.prompt.ridgefill_rows.size());
+        return true;
+    }
+
     void pre_decode() {
         // a slot held for a context shift waits until the job ends
         if (!tu_job.active) {
@@ -5501,6 +6180,11 @@ private:
                 n_discard = std::clamp(n_discard, 0, std::max(0, n_left - 1));
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
+
+                // the shifted positions are below the end of the filled prompt
+                if (!params_base.ridgefill_path.empty()) {
+                    llama_ridgefill_seq_set(ctx_tgt, slot.id, 0);
+                }
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
@@ -5731,6 +6415,9 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        int32_t ridgefill_budget = std::max(0, n_batch - batch.size());
+        const int32_t ridgefill_capacity = ridgefill_budget;
+        if (!params_base.ridgefill_path.empty()) { ++ridgefill_iteration; }
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -6085,7 +6772,9 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                // [TAG_SLOT_AUTO] a prefix restored from a snapshot holds the whole head: pos_min is
+                                // 0, and no checkpoint has to make up for a slid window
+                                if (pos_min >= pos_min_thold && !slot.auto_base) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -6157,6 +6846,8 @@ private:
                             }
                         }
 
+                        slot.auto_base = false;
+
                         // [TAG_PROMPT_LOGITS]
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
@@ -6179,6 +6870,163 @@ private:
                         // a prompt read from the start begins a new lineage
                         if (n_past == 0) {
                             common_speculative_reset_state(spec.get(), slot.id);
+                        }
+
+                        if (!params_base.ridgefill_path.empty()) {
+                            const auto & tparams = slot.task->params;
+                            const std::string mode = tparams.ridgefill ? tparams.ridgefill_mode : "off";
+                            auto * rf = llama_init->ridgefill();
+                            if (mode != "off" && tparams.ridgefill_tail > 0 && tparams.ridgefill_tail < llama_ridgefill_tail_min(rf)) {
+                                send_error(slot, "ridgefill_tail is below this projector's tail_min", ERROR_TYPE_INVALID_REQUEST);
+                                slot.release();
+                                return;
+                            }
+
+                            // a prompt that needs outputs before its tail cannot be filled
+                            const int32_t p_fill = tparams.ridgefill && !slot.need_embd() && !input_tokens.has_mtmd ?
+                                common_ridgefill_p_end(params_base, slot.task->n_tokens(), tparams.ridgefill_tail, mode) : 0;
+                            const bool extra_sweep = mode != "off" && (tparams.ridgefill_s1_window > 0 || tparams.ridgefill_vtail);
+                            // a prompt below min_prompt has no fill (p_fill == 0) and runs exact, so it needs no sweep checks
+                            if (extra_sweep && p_fill > 0) {
+                                try {
+                                    char architecture[32] = {};
+                                    if (llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) <= 0 || std::string(architecture) != "qwen35") {
+                                        throw std::invalid_argument("RidgeFill: S1/vtail two-sweep prefill supports qwen35 only");
+                                    }
+                                    common_params selection = params_base;
+                                    selection.ridgefill_mode = mode;
+                                    selection.ridgefill_s1_window = tparams.ridgefill_s1_window;
+                                    selection.ridgefill_s1_factor = tparams.ridgefill_s1_factor;
+                                    selection.ridgefill_vtail = tparams.ridgefill_vtail;
+                                    selection.ridgefill_vtail_rows = tparams.ridgefill_vtail_rows;
+                                    selection.ridgefill_header_rows = tparams.ridgefill_header_rows;
+                                    selection.n_batch = llama_n_batch(ctx_tgt);
+                                    if (slot.need_embd() || input_tokens.has_mtmd) {
+                                        throw std::invalid_argument("RidgeFill: S1/vtail does not support embeddings or multimodal prompts");
+                                    }
+                                    common_ridgefill_validate_sweep(selection, slot.task->n_tokens(), p_fill, slot.task->n_tokens(), llama_n_ubatch(ctx_tgt));
+                                    if (tparams.ridgefill_vtail && tparams.ridgefill_vtail_rows >= slot.task->n_tokens() - p_fill) {
+                                        throw std::invalid_argument("RidgeFill vtail: calibration would consume the deferred final token; reduce ridgefill_vtail_rows");
+                                    }
+                                } catch (const std::exception & error) {
+                                    send_error(slot, error.what(), ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
+                            }
+                            const bool use_sweep = p_fill > 0 && mode == "quality+qattn" && (params_base.ridgefill_qattn_share > 0 || extra_sweep);
+                            if (use_sweep && (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                                    slot.task->is_parent() || slot.task->is_child() || slot.can_speculate() || !slot.lora.empty())) {
+                                send_error(slot, "RidgeFill quality+qattn requires an independent text completion without speculative decoding or LoRA", ERROR_TYPE_INVALID_REQUEST);
+                                slot.release();
+                                return;
+                            }
+                            std::vector<llama_pos> rows;
+                            if (p_fill > 0 && mode != "speed") {
+                                try {
+                                    common_params selection = params_base;
+                                    selection.ridgefill_s1_window = tparams.ridgefill_s1_window;
+                                    selection.ridgefill_s1_factor = tparams.ridgefill_s1_factor;
+                                    selection.ridgefill_vtail = tparams.ridgefill_vtail;
+                                    selection.ridgefill_vtail_rows = tparams.ridgefill_vtail_rows;
+                                    selection.ridgefill_share = tparams.ridgefill_share;
+                                    selection.ridgefill_special_exact = tparams.ridgefill_special_exact;
+                                    selection.ridgefill_lexical = tparams.ridgefill_lexical;
+                                    selection.ridgefill_lexical_window = tparams.ridgefill_lexical_window;
+                                    selection.ridgefill_lexical_min_words = tparams.ridgefill_lexical_min_words;
+                                    selection.ridgefill_lexical_span_rows = tparams.ridgefill_lexical_span_rows;
+                                    selection.ridgefill_lexical_max_occurrences = tparams.ridgefill_lexical_max_occurrences;
+                                    selection.ridgefill_header_rows = tparams.ridgefill_header_rows;
+                                    selection.ridgefill_qattn_window_mode = tparams.ridgefill_qattn_window_mode;
+                                    selection.ridgefill_qattn_turn_cap = tparams.ridgefill_qattn_turn_cap;
+                                    rows = common_ridgefill_rows(selection, rf, input_tokens.get_tokens().data(), p_fill, mode);
+                                } catch (const std::exception & error) {
+                                    send_error(slot, error.what(), ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
+                            }
+                            if (use_sweep) {
+                                // Question-selected rows depend on the whole prompt.
+                                slot.prompt_clear();
+                                n_past = 0;
+                                auto & sweep_params = slot.ridgefill_sweep_params;
+                                sweep_params = {};
+                                sweep_params.n_embd = llama_model_n_embd(model_tgt);
+                                sweep_params.n_tokens = slot.task->n_tokens();
+                                sweep_params.n_prefix = p_fill;
+                                sweep_params.n_batch = n_batch;
+                                sweep_params.split = llama_ridgefill_split(rf);
+                                sweep_params.s1 = tparams.ridgefill_s1_window > 0;
+                                sweep_params.s1_window = tparams.ridgefill_s1_window;
+                                sweep_params.s1_factor = tparams.ridgefill_s1_factor;
+                                sweep_params.projector = rf;
+                                sweep_params.special_exact = tparams.ridgefill_special_exact;
+                                sweep_params.lexical = tparams.ridgefill_lexical;
+                                sweep_params.lexical_options = {tparams.ridgefill_lexical_window, tparams.ridgefill_lexical_min_words,
+                                        tparams.ridgefill_lexical_span_rows, tparams.ridgefill_lexical_max_occurrences};
+                                sweep_params.vtail = tparams.ridgefill_vtail;
+                                sweep_params.vtail_rows = tparams.ridgefill_vtail_rows;
+                                sweep_params.qattn_share = params_base.ridgefill_qattn_share;
+                                sweep_params.qattn_window = params_base.ridgefill_qattn_window;
+                                sweep_params.qattn_window_mode = tparams.ridgefill_qattn_window_mode;
+                                sweep_params.qattn_turn_cap = tparams.ridgefill_qattn_turn_cap;
+                                sweep_params.qattn_blind = params_base.ridgefill_qattn_blind;
+                                sweep_params.defer_last_token = true;
+                                slot.ridgefill_sweep = std::make_unique<server_ridgefill_sweep>();
+                            }
+                            const int32_t vtail_rows = mode != "off" && tparams.ridgefill_vtail ? std::min(tparams.ridgefill_vtail_rows, slot.task->n_tokens() - p_fill) : 0;
+                            const int32_t cached_fill = std::min({slot.prompt.n_filled, p_fill, n_past});
+                            // Only a change in what the shared range must CONTAIN invalidates the cache: another mode or
+                            // another vtail. Neither a moved fill boundary nor another exact-row selection does: the cells
+                            // before both boundaries hold the same projections, cells between them were computed exactly,
+                            // which is at least as accurate as a fill, and a row that the new selection marks exact but
+                            // that is already cached simply keeps what it holds. Zeroing there re-read the whole prompt on
+                            // every chat step; the common case is a step whose delta is far smaller than the exact tail,
+                            // where the cached prefix already covers the whole fill region and nothing has to be filled.
+                            if (cached_fill > 0 && (slot.prompt.ridgefill_mode != mode || slot.prompt.ridgefill_vtail_rows != vtail_rows)) {
+                                n_past = 0;
+                            }
+                            if (slot.prompt.n_filled > 0 && n_past > 0 && slot.prompt.n_filled != p_fill) {
+                                SLT_INF(slot, "RidgeFill: the fill boundary moved from %d to %d, reusing all %d cached tokens%s\n",
+                                        slot.prompt.n_filled, p_fill, n_past, p_fill <= n_past ? ", filling nothing" : "");
+                            }
+
+                            const int32_t retained_end = std::min(slot.prompt.n_filled, n_past);
+                            const int32_t retained_start = std::min(slot.prompt.ridgefill_fill_start, retained_end);
+                            slot.prompt.ridgefill_fill_start = p_fill > n_past && retained_start == retained_end ? n_past : retained_start;
+                            // every cached cell is covered, whether projected before or computed exactly
+                            slot.prompt.n_filled = std::max(n_past, p_fill);
+                            // invariant: the fill start never points past the filled range
+                            slot.prompt.ridgefill_fill_start = std::min(slot.prompt.ridgefill_fill_start, slot.prompt.n_filled);
+                            slot.stats.n_prompt_filled = std::max(0, p_fill - n_past);
+                            slot.prompt.ridgefill_mode = mode;
+                            slot.prompt.ridgefill_vtail_rows = vtail_rows;
+                            slot.prompt.ridgefill_rows = rows;
+                            if (!use_sweep) {
+                                // The report describes the fill region against its own offset, so a real fill reports
+                                // the whole region; one that reused the cache reports nothing filled.
+                                if (p_fill > n_past) {
+                                    ridgefill_report_prompt(slot, p_fill, rows);
+                                } else {
+                                    ridgefill_report_prompt(slot, 0, std::vector<llama_pos>{});
+                                }
+                            }
+
+                            llama_ridgefill_seq_set(ctx_tgt, slot.id, p_fill > n_past ? p_fill : 0);
+                            if (p_fill > n_past) {
+                                if (llama_ridgefill_set_alpha(ctx_tgt, params_base.ridgefill_alpha) < 0 ||
+                                        llama_ridgefill_seq_set_rows(ctx_tgt, slot.id, rows.data(), rows.size()) < 0) {
+                                    send_error(slot, "RidgeFill: alpha or quality exact rows were refused", ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
+                            }
+
+                            if (p_fill > n_past) {
+                                SLT_INF(slot, "RidgeFill: filling prompt tokens [%d, %d) of %d, exact tail %d, mode %s, exact prefix rows %zu\n",
+                                        n_past, p_fill, slot.task->n_tokens(), slot.task->n_tokens() - p_fill, mode.c_str(), rows.size());
+                            }
                         }
 
                         slot.stats.n_prompt_cached    = n_past;
@@ -6212,7 +7060,9 @@ private:
                                 }
                                 // the plan reads the target's sequence end to tell a resumed prefix from a fresh prompt; trim the
                                 // cached tail here (the prompt trim below runs after this block) so a reused slot does not look resumed
-                                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                                if (!slot.ridgefill_sweep) {
+                                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                                }
                                 common_speculative_prefill_plan(spec.get(), slot.id, n_end, marks);
                             }
                         }
@@ -6228,6 +7078,14 @@ private:
                             }
                         }
                     } // end of SLOT_STATE_STARTED
+
+                    if (slot.ridgefill_sweep) {
+                        ridgefill_budget = std::min(ridgefill_budget, n_batch - batch.size());
+                        const int32_t before = ridgefill_budget;
+                        const bool ready = ridgefill_sweep_prompt(slot, ridgefill_budget, ridgefill_capacity);
+                        n_batch = std::max(batch.size(), n_batch - (before - ridgefill_budget));
+                        if (!ready) { return; }
+                    }
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
@@ -6245,7 +7103,9 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    slot.mem.seq_rm(slot.id, p0, -1);
+                    if (!slot.ridgefill_sweep) {
+                        slot.mem.seq_rm(slot.id, p0, -1);
+                    }
 
                     // [TAG_KV_EVICT_IDLE] in a unified cache a prompt keeps its window tight only while its cells stay one run: the
                     // cells after the slot's last must be free, or a free run must hold the whole prompt when the slot starts empty.
@@ -6342,6 +7202,23 @@ private:
                             auto lru = [](const server_slot * a, const server_slot * b) { return a->t_last_used < b->t_last_used; };
                             std::sort(idle.begin(),   idle.end(),   lru);
                             std::sort(longer.begin(), longer.end(), lru);
+                            // [TAG_SLOT_AUTO] a restored shape is what the next session of its workspace starts from:
+                            // it is the last thing the cache gives up for room
+                            {
+                                auto shapes_last = [this](std::vector<server_slot *> & v) {
+                                    std::vector<server_slot *> keep;
+                                    std::vector<server_slot *> rest;
+                                    for (auto * s : v) {
+                                        (slot_auto_is_state(*s) ? keep : rest).push_back(s);
+                                    }
+                                    if (!rest.empty()) {
+                                        v = rest;
+                                        v.insert(v.end(), keep.begin(), keep.end());
+                                    }
+                                };
+                                shapes_last(idle);
+                                shapes_last(longer);
+                            }
                             const size_t n_shorter = idle.size();
                             if (prompt_cache) {
                                 idle.insert(idle.end(), longer.begin(), longer.end());
@@ -6432,7 +7309,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !slot.ridgefill_sweep;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -6499,6 +7376,12 @@ private:
                     const int32_t n_fill_slot = to_job && !generating.empty() ? std::min<int32_t>(n_fill, tu_gen_job_rows_for(slot)) : n_fill;
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && pb.size() < n_fill_slot) {
+                        // [TAG_SLOT_AUTO] break here: a state of the prompt's head is taken at this exact position
+                        if (slot.auto_stop_at > 0 && slot.prompt.n_tokens() == slot.auto_stop_at) {
+                            slot.auto_stop_at = -1;
+                            break;
+                        }
+
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -6632,6 +7515,9 @@ private:
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
+
+                    // [TAG_SLOT_AUTO] the permanent head's state, taken where the learning put it
+                    slot_auto_offer(slot, n_tokens_start, n_tokens_cur);
 
                     if (n_tokens_cur > 0) {
                         slot.tu_last_read_seq = ++tu_read_seq;
@@ -6868,6 +7754,10 @@ private:
             }
 
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                if (slot.ridgefill_sweep) {
+                    slot.ridgefill_sweep->finish_external_tail(ctx_tgt, slot.id);
+                    slot.ridgefill_sweep.reset();
+                }
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch_view);
@@ -7285,6 +8175,12 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    for (auto & slot : impl->slots) {
+        if (slot.ridgefill_sweep && slot.is_processing()) {
+            impl->send_error(slot, "RidgeFill quality+qattn: server is shutting down", ERROR_TYPE_SERVER);
+            slot.release();
+        }
+    }
 }
 
 void server_context::terminate() {
@@ -7756,6 +8652,26 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
         { "tu",                          tu }, // two-user scheduling, the effective values
     };
+
+    if (!params.ridgefill_path.empty() && params.ridgefill_mode != "off") {
+        props["ridgefill"] = json {
+            { "projector", params.ridgefill_path }, { "mode", params.ridgefill_mode },
+            { "tail", params.ridgefill_tail }, { "min_prompt", params.ridgefill_min_prompt },
+            { "share", params.ridgefill_share }, { "digits", params.ridgefill_digits }, { "alpha", params.ridgefill_alpha },
+            { "qattn_share", params.ridgefill_qattn_share }, { "qattn_window", params.ridgefill_qattn_window },
+            { "qattn_blind", params.ridgefill_qattn_blind },
+            { "lexical", params.ridgefill_lexical },
+            { "lexical_window", params.ridgefill_lexical_window },
+            { "lexical_min_words", params.ridgefill_lexical_min_words },
+            { "lexical_span_rows", params.ridgefill_lexical_span_rows },
+            { "lexical_max_occurrences", params.ridgefill_lexical_max_occurrences },
+            { "special_exact", params.ridgefill_special_exact }, { "header_rows", params.ridgefill_header_rows },
+            { "qattn_window_mode", params.ridgefill_qattn_window_mode }, { "qattn_turn_cap", params.ridgefill_qattn_turn_cap },
+            { "s1_window", params.ridgefill_s1_window }, { "s1_factor", params.ridgefill_s1_factor },
+            { "vtail", params.ridgefill_vtail }, { "vtail_rows", params.ridgefill_vtail_rows },
+            { "stream_projector", params.ridgefill_stream_projector },
+        };
+    }
     if (params.use_jinja) {
         if (!tmpl_tools.empty()) {
             props["chat_template_tool_use"] = tmpl_tools;

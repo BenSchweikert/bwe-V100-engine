@@ -21,6 +21,11 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+struct llama_ridgefill;
+struct llama_ridgefill_part_state;
+class  llm_graph_input_ridgefill;
+class  llm_graph_input_ridgefill_part;
+struct llama_model;
 
 struct llama_memory_context_i;
 
@@ -897,6 +902,51 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// RidgeFill parameters of one ubatch (RF27-INTERFACE.md §3); all of them are part of the graph-reuse key
+enum llm_ridgefill_part : int32_t {
+    LLM_RIDGEFILL_PART_FULL  = 0, // single pass: layers [0, split), then fill or stock late layers
+    LLM_RIDGEFILL_PART_LOWER = 1, // sweep 1: layers [0, split) only; h_S of every row is a graph output
+    LLM_RIDGEFILL_PART_LATE  = 2, // sweeps 2-3: no embedding, no lower layers; h_S is a graph input
+    LLM_RIDGEFILL_PART_S1_FILL  = 3, // S1 pass 1: late attention layers' K/V of prefix rows from the fill (GDN untouched)
+    LLM_RIDGEFILL_PART_S1_PROBE = 4, // S1 window: late layers exact for window rows, attention mass over the prefix
+};
+
+struct llm_graph_params_ridgefill {
+    const llama_ridgefill * rf   = nullptr; // non-null iff the ubatch is filled or part != FULL
+    int32_t                 fill = 0;       // llm_ridgefill_fill
+    llm_ridgefill_part      part = LLM_RIDGEFILL_PART_FULL;
+    int32_t                 n_rows  = 0;     // |R| in this ubatch (shape of the rows input)
+    bool                    reuse_kv = false; // S1_FILL already wrote the bulk prefix attention K/V
+    bool                    correct = false; // the correction-scale input exists (correction ubatch, alpha != 0)
+    float                   alpha   = 0.0f;  // the correction scale of speed mode
+
+    const llama_pos              * p_end    = nullptr; // [LLAMA_MAX_SEQ] per-sequence fill ends (stable pointer)
+    const std::vector<llama_pos> * rows_seq = nullptr; // [LLAMA_MAX_SEQ] per-sequence exact rows (stable pointer)
+
+    // part != FULL: the sweep state of the ubatch's (single) sequence, its generation (bumped when it is set), and
+    // the number of ubatch rows inside its capture window (LOWER)
+    const llama_ridgefill_part_state * part_state = nullptr;
+    uint64_t                           part_gen   = 0;
+    int32_t                            n_win      = 0;
+
+    bool    s1_attn_only = false; // S1_FILL: the fill writes the late attention layers only
+    bool stream_host_tail = false;
+    int32_t stream_layer = -1;
+    ggml_tensor * stream_w = nullptr;
+    ggml_tensor * stream_b = nullptr;
+    bool    s1_probe     = false; // S1_PROBE: explicit-softmax attention over the prefix + window, mass output
+    int32_t vtail_rows   = 0;     // > 0: the first tail ubatch of a LATE replay; scale the bulk prefix V (vtail)
+    const std::vector<llama_pos> * rows_vtail = nullptr; // vtail: the sequence's exact rows (they keep their V)
+
+    bool operator==(const llm_graph_params_ridgefill & o) const {
+        return rf == o.rf && fill == o.fill && part == o.part && n_rows == o.n_rows && reuse_kv == o.reuse_kv && correct == o.correct &&
+               alpha == o.alpha && p_end == o.p_end && rows_seq == o.rows_seq &&
+               part_state == o.part_state && part_gen == o.part_gen && n_win == o.n_win &&
+               s1_attn_only == o.s1_attn_only && s1_probe == o.s1_probe && vtail_rows == o.vtail_rows &&
+               rows_vtail == o.rows_vtail && stream_layer == o.stream_layer && stream_host_tail == o.stream_host_tail && stream_w == o.stream_w && stream_b == o.stream_b;
+    }
+};
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -914,6 +964,7 @@ struct llm_graph_params {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
+    llm_graph_params_ridgefill ridgefill; // rf is set for a ubatch that is filled
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1036,7 +1087,8 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            ridgefill == other.ridgefill;
     }
 };
 
@@ -1085,6 +1137,8 @@ public:
 
     void set_params(const llm_graph_params & params);
 
+    const llm_graph_params & get_params() const { return params; }
+
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
@@ -1093,6 +1147,9 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    ggml_tensor * t_rf_mass     = nullptr; // RidgeFill S1_PROBE: F32 [n_kv] attention mass per KV cell
+    ggml_tensor * t_rf_vtail    = nullptr; // RidgeFill vtail: F32 [n_head_kv, n_late_attn] the scales applied
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1201,6 +1258,9 @@ struct llm_graph_context {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
+    const llama_ridgefill * ridgefill; // = ridgefill_params.rf
+
+    const llm_graph_params_ridgefill ridgefill_params;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1414,6 +1474,31 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il) const;
+
+    // RidgeFill (llama-ridgefill.cpp): on a filled ubatch at il == split, store the K/V of layers [il, n_layer)
+    // predicted from inp and return true; the caller must then stop building the graph
+    bool build_ridgefill(
+            const llama_model & model,
+                          int   il,
+                  ggml_tensor * inp,
+                  ggml_tensor * inp_pos,
+      llm_graph_input_attn_kv * inp_attn,
+                  ggml_tensor * inp_out_ids) const;
+
+    // Muse-Glimmer variant on the ISWA cache (late global K/V only, speed fill)
+    bool build_ridgefill_muse(
+            const llama_model & model,
+                          int   il,
+                  ggml_tensor * inp,
+                  ggml_tensor * inp_pos,
+      llm_graph_input_attn_kv_iswa * inp_attn,
+                  ggml_tensor * inp_out_ids) const;
+
+    // RidgeFill (llama-ridgefill.cpp): the rows / correction-scale input of a filled ubatch, nullptr if it has neither
+    llm_graph_input_ridgefill * build_inp_ridgefill(llm_graph_input_attn_kv * inp_attn) const;
+
+    // RidgeFill sweeps (llama-ridgefill.cpp): the row inputs of a LOWER / LATE ubatch, nullptr for FULL
+    llm_graph_input_ridgefill_part * build_inp_ridgefill_part() const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

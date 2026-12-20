@@ -354,7 +354,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         // Volta MoE: with many experts each one sees only a few tokens of the batch, so the grouped
         // MMQ kernel beats the per-expert fallback (host sync plus a small GEMM per expert) at any batch
-        if (n_experts > 0 && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_TURING) {
+        static const bool moe_no_mmq = [] {
+            const char * e = getenv("GGML_CUDA_MOE_NO_MMQ");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (n_experts > 0 && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_TURING && !moe_no_mmq) {
             return true;
         }
         // the MMQ / dequantize+cuBLAS crossover. Only Volta gets here with FP16 tensor cores (Turing+ returned above),

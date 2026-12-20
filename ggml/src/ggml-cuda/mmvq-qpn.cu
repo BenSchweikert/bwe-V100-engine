@@ -377,7 +377,18 @@ static const qpn_route qpn_routes_0095[] = {
     { GGML_TYPE_Q4_K,   1024,  5120 },
 };
 
+// LLAMA_QPN_NO_OUTPUT_HEAD=1 keeps the output head in GGUF layout: a repacked weight is readable only as
+// MUL_MAT's src0, and a draft that gathers lm_head rows for its candidates (DSpine's refinement tail) needs them.
+// The head's route is worth 1.86 -> 1.72 ms per round, far less than turning every route off.
+static bool ggml_cuda_qpn_is_output_head(ggml_type type, int64_t n, int64_t k) {
+    static const bool no_head = [] { const char * e = getenv("LLAMA_QPN_NO_OUTPUT_HEAD"); return e != nullptr && atoi(e) != 0; }();
+    return no_head && k > 0 && n > 8*k; // the head's row count dwarfs its width
+}
+
 static const qpn_route * ggml_cuda_qpn_find_route(const ggml_type type, const int64_t n, const int64_t k) {
+    if (ggml_cuda_qpn_is_output_head(type, n, k)) {
+        return nullptr;
+    }
     for (const qpn_route & r : qpn_routes) {
         if (r.type == type && r.n == n && r.k == k) {
             return &r;

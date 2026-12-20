@@ -778,6 +778,27 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    bool defer_backends = !params.ridgefill_path.empty();
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg.rfind("--", 0) == 0) { std::replace(arg.begin(), arg.end(), '_', '-'); }
+        const auto found = arg_to_options.find(arg);
+        if (found == arg_to_options.end()) { continue; }
+        const auto & opt = *found->second.first;
+        if (std::string(opt.args.front()) == "--ridgefill") { defer_backends = true; }
+        if (!opt.handler_void && !opt.handler_bool) { i += opt.handler_str_str ? 2 : 1; }
+    }
+    std::vector<std::function<void()>> backend_options;
+    auto handle_string = [&](const common_arg & opt, const std::string & value) {
+        const std::string name = opt.args.front();
+        if (defer_backends && (name == "-dev" || name == "-mmdev" || name == "--rpc" || name == "-ot" ||
+                name == "--spec-draft-device" || name == "--spec-draft-override-tensor")) {
+            backend_options.push_back([&, opt, value]() { opt.handler_string(params, value); });
+        } else {
+            opt.handler_string(params, value);
+        }
+    };
+
     // handle environment variables
     for (auto & opt : ctx_arg.options) {
         std::string value;
@@ -793,7 +814,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     opt.handler_bool(params, parse_bool_value(value));
                 }
                 if (opt.handler_string) {
-                    opt.handler_string(params, value);
+                    handle_string(opt, value);
                     continue;
                 }
             } catch (std::exception & e) {
@@ -854,7 +875,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     continue;
                 }
                 if (opt.handler_string) {
-                    opt.handler_string(params, val);
+                    handle_string(opt, val);
                     continue;
                 }
 
@@ -876,6 +897,23 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+    if (params.ridgefill_mode != "off" && (params.ridgefill_s1_window > 0 || params.ridgefill_vtail) && params.ridgefill_path.empty()) {
+        throw std::invalid_argument("RidgeFill: S1/vtail requires --ridgefill PROJECTOR");
+    }
+    if (!params.ridgefill_path.empty()) {
+        common_ridgefill_validate_options(params);
+        if (ctx_arg.ex == LLAMA_EXAMPLE_CLI && params.ridgefill_mode != "off" && (params.ridgefill_s1_window > 0 || params.ridgefill_vtail)) {
+            throw std::invalid_argument("S1/vtail requires the server/scorer two-sweep flow; unavailable in llama-cli");
+        }
+        common_ridgefill_require_api_v2(params);
+    }
+    if ((ctx_arg.ex == LLAMA_EXAMPLE_CLI || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY) && params.embedding) {
+        throw std::invalid_argument("--embeddings is not supported by this tool");
+    }
+    if ((ctx_arg.ex == LLAMA_EXAMPLE_CLI || ctx_arg.ex == LLAMA_EXAMPLE_PERPLEXITY) && params.n_cache_reuse != 0) {
+        throw std::invalid_argument("--cache-reuse is not supported by this tool");
+    }
+    for (const auto & option : backend_options) { option(); }
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
@@ -2973,6 +3011,146 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
     add_opt(common_arg(
+        {"--ridgefill"}, "FNAME",
+        "path to a RidgeFill projector (experimental): the prompt tokens before the exact tail run the first layers only, the KV cache of the later layers is predicted (approximate prefill)",
+        [](common_params & params, const std::string & value) {
+            params.ridgefill_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-tail"}, "N",
+        "RidgeFill: number of last prompt tokens computed exactly (default: projector tail_default)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--ridgefill-tail must be at least 1");
+            }
+            params.ridgefill_tail = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-tail-frac"}, "F",
+        "RidgeFill: exact tail as a fraction of the prompt, so it grows with it (default: 0, a fixed tail)",
+        [](common_params & params, const std::string & value) {
+            size_t end = 0;
+            double parsed = 0.0;
+            try {
+                parsed = std::stod(value, &end);
+            } catch (const std::exception &) {
+                throw std::invalid_argument("--ridgefill-tail-frac expects a number in [0, 1)");
+            }
+            if (end != value.size() || !(parsed >= 0.0 && parsed < 1.0)) {
+                throw std::invalid_argument("--ridgefill-tail-frac expects a number in [0, 1)");
+            }
+            params.ridgefill_tail_frac = (float) parsed;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-tail-max"}, "N",
+        "RidgeFill: upper bound for a fractional exact tail (default: 0, no cap)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--ridgefill-tail-max must be nonnegative");
+            }
+            params.ridgefill_tail_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-min-prompt"}, "N",
+        string_format("RidgeFill: prompts shorter than N tokens are not filled (default: %d)", params.ridgefill_min_prompt),
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("--ridgefill-min-prompt must be nonnegative"); }
+            params.ridgefill_min_prompt = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-mode"}, "MODE", "RidgeFill: off|speed|quality|quality+qattn (default: speed with --ridgefill)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-mode", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-share"}, "N", "RidgeFill: class row share in [0, 1] (default: projector)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-share", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-digits"}, "on|off", "RidgeFill: keep digit rows exact (default: projector)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-digits", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-stream-projector"}, "on|off", "RidgeFill: stream host maps in the layer-major server/scorer sweep (default: off)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-stream-projector", value); }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ridgefill-lexical"}, "on|off", "RidgeFill: reserve rare question-matching prefix spans (default: off; server/scorer)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-lexical", value); }
+    ));
+    add_opt(common_arg(
+        {"--ridgefill-lexical-window"}, "N", "RidgeFill lexical: content window in tokens ([1, 4096], default: 64)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-lexical-window", value); }
+    ));
+    add_opt(common_arg(
+        {"--ridgefill-lexical-min-words"}, "N", "RidgeFill lexical: minimum consecutive matching words ([2, 4096], default: 4)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-lexical-min-words", value); }
+    ));
+    add_opt(common_arg(
+        {"--ridgefill-lexical-span-rows"}, "N", "RidgeFill lexical: reserved rows from the unit start ([1, 4096], default: 80)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-lexical-span-rows", value); }
+    ));
+    add_opt(common_arg(
+        {"--ridgefill-lexical-max-occurrences"}, "N", "RidgeFill lexical: maximum prefix occurrences of an anchor word ([1, 4096], default: 2)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-lexical-max-occurrences", value); }
+    ));
+    add_opt(common_arg(
+        {"--ridgefill-special-exact"}, "on|off", "RidgeFill: keep added/special token rows exact in quality modes (default: off)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-special-exact", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-header-rows"}, "K", "RidgeFill: keep K rows after each special token exact in quality modes (default: 0)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-header-rows", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-qattn-window-mode", "--qattn-window-mode"}, "last|turn", "RidgeFill: question window rule (default: last; turn uses the last complete user header)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-qattn-window-mode", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-qattn-turn-cap", "--qattn-turn-cap"}, "N", "RidgeFill: maximum question rows from the last user turn (default: 256)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-qattn-turn-cap", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-s1-window"}, "W", "RidgeFill: late attention probe window rows (0: off; use 256 to enable)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-s1-window", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-trim-kv"}, "on|off", "RidgeFill: reuse S1 bulk K/V in the late sweep (default: on)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-trim-kv", value); }
+    ));
+    add_opt(common_arg(
+        {"--ridgefill-s1-factor"}, "F", "RidgeFill: S1 exact-row budget factor (default: 1.0)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-s1-factor", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-vtail"}, "on|off", "RidgeFill: rescale bulk V from the first exact tail rows (default: off)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-vtail", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-vtail-rows"}, "C", "RidgeFill: rows used to measure V rescaling (default: 512)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-vtail-rows", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-alpha"}, "N", "RidgeFill: correction scale in [0, 1] (default: projector)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-alpha", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-qattn-share"}, "N", "RidgeFill: question-attention row share in [0, 1] (default: projector)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-qattn-share", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-qattn-window"}, "N", "RidgeFill: number of question query rows (default: 64)",
+        [](common_params & params, const std::string & value) { common_ridgefill_set_option(params, "--ridgefill-qattn-window", value); }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-qattn-blind"}, "RidgeFill: take question queries immediately before the prefix end",
+        [](common_params & params) { params.ridgefill_qattn_blind = true; }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",
         [](common_params & params, const std::string & value) {
@@ -3466,7 +3644,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params) {
             params.embedding = true;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_DEBUG}).set_env("LLAMA_ARG_EMBEDDINGS"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_DEBUG, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_EMBEDDINGS"));
     add_opt(common_arg(
         {"--rerank", "--reranking"},
         string_format("enable reranking endpoint on server (default: %s)", "disabled"),
@@ -3574,7 +3752,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int value) {
             params.n_cache_reuse = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_REUSE"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY}).set_env("LLAMA_ARG_CACHE_REUSE"));
     add_opt(common_arg(
         {"--metrics"},
         string_format("enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled"),
@@ -3609,6 +3787,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (!params.slot_save_path.empty() && params.slot_save_path[params.slot_save_path.size() - 1] != DIRECTORY_SEPARATOR) {
                 params.slot_save_path += DIRECTORY_SEPARATOR;
             }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-auto-name"}, "NAME",
+        "keep the permanent prompt-prefix states NAME in --slot-save-path: the head of a prompt (before its first user "
+        "turn) is captured where it repeats, and a prompt that begins with one of those states prefills only its own tail "
+        "(default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_validate_filename(value)) {
+                throw std::invalid_argument("invalid snapshot file name: " + value);
+            }
+            params.slot_auto_name = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-auto-restore"},
+        {"--no-slot-auto-restore"},
+        string_format("load the --slot-auto-name states into the slots at startup (default: %s)",
+                params.slot_auto_restore ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.slot_auto_restore = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-auto-save"},
+        {"--no-slot-auto-save"},
+        string_format("capture the prompt head where it repeats: the grid once, then the divergence of each new prompt "
+                "(default: %s)",
+                params.slot_auto_save ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.slot_auto_save = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-auto-min-prefix"}, "N",
+        string_format("the shortest head in tokens worth capturing (default: %d)",
+                params.slot_auto_min_prefix),
+        [](common_params & params, int value) {
+            params.slot_auto_min_prefix = std::max(1, value);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
