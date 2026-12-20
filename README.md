@@ -56,15 +56,18 @@ line from [Build](#build).
 ### Run
 
 ```bash
-./bwe_run_muse.sh                         # 262144 ctx, 4 slots unified, f16 KV, DFlash2 n-max 7, port 8084
+./bwe_run_muse.sh                         # 524288 ctx, 4 slots unified, f16 KV, DFlash2 n-max 7, port 8084
+BWE_CTX=262144 ./bwe_run_muse.sh          # smaller pool (22.7 GiB start)
 BWE_PORT=9090 BWE_CTX=131072 ./bwe_run_muse.sh
 BWE_MODELS_DIR=/home/andre/models ./bwe_run_muse.sh
 ```
 
 Environment: `BWE_MODELS_DIR` (default `models`), `BWE_BIN` (default `build/bin/llama-server`), `BWE_PORT`
-(default 8084), `BWE_CTX`, `BWE_UB`, `BWE_NMAX`, and `BWE_MMPROJ` (path to the vision projector, adds
-`--mmproj`). The KV cache is `f16` on purpose: at 262,144 tokens the 13 full-attention layers need only
-~4.3 GiB, and a `q8_0` cache for this architecture would take the generic F16-copy attention path on Volta.
+(default 8084), `BWE_CTX` (default 524288; 262144 uses less VRAM), `BWE_UB`, `BWE_NMAX`, and `BWE_MMPROJ`
+(path to the vision projector, adds `--mmproj`). The launcher passes `-fit off` (the memory-fit probe fails
+loading the draft above 262144; without fitting 524288 loads cleanly). The KV cache is `f16` on purpose:
+at 524,288 tokens the 13 full-attention layers need ~6.5 GiB, and a `q8_0` cache for this architecture would
+take the generic F16-copy attention path on Volta.
 
 ### Measured on a V100-SXM2-32GB (WSL2, CUDA 12.8, greedy)
 
@@ -83,9 +86,13 @@ Compared with stock llama.cpp on the short prompt, BWE gives **2.6× decode** (3
 **1.3× prefill** (928 → 1236 tok/s); against Qwen3.8-27B on the same host and prompt, Muse is +4 % prefill
 and +33 % decode.
 
-- **262144 ctx / 4 slots:** 22.7 GiB VRAM at start, 24.0 GiB under four concurrent requests (~8 GiB spare
-  of 32.8 GiB). Four simultaneous 756-T prompts reached 57–58 tok/s aggregate in this test mix, with
-  individual slots at 120–175 tok/s depending on acceptance.
+- **524288 ctx / 4 slots (default):** 26.5 GiB VRAM at start, 26.8 GiB after a request (~5.3 GiB spare of
+  32.8 GiB); smoke-tested with DFlash2 (correct output, acceptance 19/25). **262144 ctx:** 22.7 GiB at
+  start, 24.0 GiB under four concurrent requests (~8 GiB spare). Four simultaneous 756-T prompts reached
+  57–58 tok/s aggregate in this test mix, with individual slots at 120–175 tok/s depending on acceptance.
+- **1,048,576 ctx** does not fit on 32 GB with `Q4_K_XL` + f16 KV + draft: the target alone uses 31.5 GiB.
+  It would need a direct `q8_0` D=128/GQA-16 attention kernel (the generic Volta path copies the cache to
+  f16) or a smaller quantization.
 - **n-max 7** is the optimum on this card; n-max 15 raises mean accepted length from 3.85 to 4.54 but the
   16-row verify/draft step costs more overall (90.3 vs 94.8 tok/s on the 2737-T prompt).
 
