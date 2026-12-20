@@ -5,7 +5,8 @@
 > (a gapped draft cache on resumed prompts, and less log noise) and the
 > [recommendation to run Swift 1.5 as the primary checkpoint](RECOMMENDATION-SWIFT.md), which
 > [`bwe_run.sh`](bwe_run.sh) already does by default. Built and run on one V100 32 GB under WSL2, CUDA 12.8,
-> `sm_70`. It also runs **Muse-Glimmer-1.5-30B** (`UD-Q4_K_XL` or `UD-Q5_K_XL` Quality) with its DFlash2 `Q4_K_M` drafter — see
+> `sm_70`. It also runs **Muse-Glimmer-1.5-30B** with its DFlash2 `Q4_K_M` drafter — `UD-Q5_K_XL` Quality
+(recommended for best quality, 262K context) or `UD-Q4_K_XL` (for 512K context) — see
 > [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b-dflash2-volta-qpn), [`install_muse_glimmer.sh`](install_muse_glimmer.sh)
 > and [`bwe_run_muse.sh`](bwe_run_muse.sh).
 
@@ -47,6 +48,12 @@ Two profiles:
   (28.6 GiB under 4 concurrent requests, ~3.4 GiB spare). 262144 is the largest pool that fits Q5 on 32 GB;
   the 524288 pool only fits Q4. Decode is not slower than Q4 — draft acceptance is higher (0.57–0.61 vs
   0.41) and the QPN routes now cover Q5_K, Q6_K and Q8_0.
+
+> **Recommendation:** use **`UD-Q5_K_XL` Quality** when answer quality matters — it has the better
+> quantization (Q5_K/Q6_K/Q8_0 instead of all Q4_K, lower KLD and higher Top-1) and runs just as fast
+> (100–104 tok/s decode, 54 tok/s with 4 concurrent slots) at 262144 tokens of context.
+> Use **`UD-Q4_K_XL`** only when you need the larger **524288-token** context, which does not fit on a
+> 32 GB V100 with Q5.
 
 ### Install
 
