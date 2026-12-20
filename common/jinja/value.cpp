@@ -149,6 +149,13 @@ static value test_type_fn(const func_args & args) {
     JJ_DEBUG("test_type_fn: type=%s, %s or %s result=%d", typeid(T).name(), typeid(U).name(), typeid(V).name(), is_type ? 1 : 0);
     return mk_val<value_bool>(is_type);
 }
+template<typename T, typename U, typename V, typename W>
+static value test_type_fn(const func_args & args) {
+    args.ensure_count(1);
+    bool is_type = is_val<T>(args.get_pos(0)) || is_val<U>(args.get_pos(0)) || is_val<V>(args.get_pos(0)) || is_val<W>(args.get_pos(0));
+    JJ_DEBUG("test_type_fn: type=%s, %s, %s or %s result=%d", typeid(T).name(), typeid(U).name(), typeid(V).name(), typeid(W).name(), is_type ? 1 : 0);
+    return mk_val<value_bool>(is_type);
+}
 template<value_compare_op op>
 static value test_compare_fn(const func_args & args) {
     args.ensure_count(2, 2);
@@ -451,8 +458,8 @@ const func_builtins & global_builtins() {
         {"test_is_integer", test_type_fn<value_int>},
         {"test_is_float", test_type_fn<value_float>},
         {"test_is_number", test_type_fn<value_int, value_float>},
-        {"test_is_iterable", test_type_fn<value_array, value_string, value_undefined>},
-        {"test_is_sequence", test_type_fn<value_array, value_string, value_undefined>},
+        {"test_is_iterable", test_type_fn<value_object, value_array, value_string, value_undefined>},
+        {"test_is_sequence", test_type_fn<value_object, value_array, value_string, value_undefined>},
         {"test_is_mapping", test_type_fn<value_object>},
         {"test_is_lower", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
@@ -515,8 +522,25 @@ const func_builtins & global_builtins() {
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
             // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            args.ensure_count(2);
+            auto a = args.get_pos(0);
+            auto b = args.get_pos(1);
+            bool res = false;
+            if (!is_val<value_undefined>(a) && !is_val<value_undefined>(b)) {
+                if (is_val<value_none>(a) && is_val<value_none>(b)) {
+                    res = true;
+                } else if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                    res = a->as_bool() == b->as_bool();
+                } else if (is_val<value_int>(a) && is_val<value_int>(b)) {
+                    const int64_t x = a->as_int();
+                    if (x >= -5 && x <= 256 && x == b->as_int()) {
+                        res = true;
+                    }
+                } else if (a == b) {
+                    res = true;
+                }
+            }
+            return mk_val<value_bool>(res);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;
@@ -944,8 +968,43 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+static value array_unique(const func_args & args) {
+    args.ensure_count(1, 4);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("unique: first argument must be an array");
+    }
+    value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
+    value attribute   = args.get_kwarg_or_pos("attribute",      2);
+    if (!attribute->is_undefined()) {
+        throw not_implemented_exception("unique: attribute not implemented");
+    }
+    const bool case_sensitive = val_case->as_bool(); // undefined == false
+    const auto & arr = args.get_pos(0)->as_array();
+    auto out = mk_val<value_array>();
+    std::vector<value> seen;
+    for (const auto & item : arr) {
+        bool dup = false;
+        for (const auto & prev : seen) {
+            if (is_val<value_string>(item) && is_val<value_string>(prev) && !case_sensitive) {
+                std::string a = item->as_string().str();
+                std::string b = prev->as_string().str();
+                std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (a == b) {
+                    dup = true;
+                    break;
+                }
+            } else if (*item == *prev) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            seen.push_back(item);
+            out->push_back(item);
+        }
+    }
+    return out;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1191,7 +1250,7 @@ const func_builtins & value_array_t::get_builtins() const {
             }
             return result;
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }

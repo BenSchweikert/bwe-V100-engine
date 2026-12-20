@@ -1,7 +1,9 @@
 # Local fixes on top of the BWE fork
 
-Three files differ from [`inscora/llama-superfast-v100-BWE-q8-dflash2`](https://github.com/inscora/llama-superfast-v100-BWE-q8-dflash2)
-at `25262fa`. Two of them are a correctness fix in the DFlash2 draft, one is log noise.
+Sections 1–3 describe three files that differ from
+[`inscora/llama-superfast-v100-BWE-q8-dflash2`](https://github.com/inscora/llama-superfast-v100-BWE-q8-dflash2)
+at `25262fa`: two are a correctness fix in the DFlash2 draft, one is log noise. The vectorized FP32→FP16
+conversion and the Muse-Glimmer-1.5-30B additions are documented below as well.
 
 ```
 $ git diff --stat
@@ -66,6 +68,29 @@ infinity) brings all 24 back unchanged.
 | `tu_order` | 1 | `TU job` | 1 |
 
 Something to keep in mind: `grep WRN` is no longer a way to find these. Use `-v` and grep the labels.
+
+## 4. Muse-Glimmer-1.5-30B support (`common/jinja/*`, `mmvq-qpn.cu`, `llama-kv-cache.cpp`, `server-context.cpp`)
+
+Added for `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`UD-Q4_K_XL`) with the DFlash2 `Q4_K_M` drafter; see
+[`README.md`](README.md#muse-glimmer-15-30b-dflash2-volta-qpn) and [`install_muse_glimmer.sh`](install_muse_glimmer.sh).
+
+* **`ggml/src/ggml-cuda/mmvq-qpn.cu`**: routes for all Muse shapes (target and draft), swept QPN splits at
+  1–4 / 5–8 / 9–16 tokens, and `LLAMA_QPN_SHAPE_CFG` override. Example at 8 rows: q/gate
+  `4096×6656` 42.3 → 28.3 µs, k/v `256×6656` 33.8 → 14.3 µs, ffn down `6656×19968` 132.8 → 105.5 µs,
+  draft k/v `1024×6656` 37.3 → 16.4 µs. Switches: `LLAMA_QPN_MUSE=0`, `LLAMA_QPN_MUSE_KV=0`,
+  `LLAMA_QPN_MUSE_HEAD=0`.
+* **`src/llama-kv-cache.cpp`**: the unified-KV per-batch window and cell placement also cover
+  `LLM_ARCH_MUSE_GLIMMER` (not only the qwen35 line).
+* **`common/jinja/{parser,value}.cpp`**: test arguments (`is sameas false`), `unique(case_sensitive=...)`,
+  object `iterable` and unary precedence for the Muse-Glimmer 1.5 chat template (chat, reasoning effort
+  and ATEM tool calls).
+* **`tools/server/server-context.cpp`**: trim the target cache tail before `common_speculative_prefill_plan`,
+  so a fresh prompt on a reused slot is not mistaken for a resumed prefix (Muse DFlash2 injected 18435 of
+  19290 rows before, 4095 with the window plan).
+
+Measured on V100-SXM2-32GB, greedy, n-max 7, 262144 ctx / 4 slots (22.7 GiB start, 24.0 GiB under load):
+2737-T prompt prefill 1185 tok/s / decode 93.4 tok/s (accept 0.41); 4919-T prompt prefill 1224 /
+decode 107.9 tok/s (accept 0.50); chat 169-T prompt decode 105.9 tok/s.
 
 ## Building
 

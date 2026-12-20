@@ -358,7 +358,7 @@ llama_kv_cache::llama_kv_cache(
         const char * e  = getenv("LLAMA_KV_WINDOW");
         const char * em = getenv("LLAMA_KV_WINDOW_MIN_TOKENS");
         kv_window = (e == nullptr || atoi(e) != 0) && n_stream == 1 && n_seq_max > 1 && !v_trans &&
-            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE);
+            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_MUSE_GLIMMER);
         kv_window_min_tok = em ? (uint32_t) std::max(1, atoi(em)) : 1;
         const char * ep = getenv("LLAMA_KV_PLACE_MIN_TOKENS");
         kv_place_min_tok = ep ? (uint32_t) std::max(1, atoi(ep)) : 1;

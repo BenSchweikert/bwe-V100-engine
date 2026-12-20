@@ -5,7 +5,9 @@
 > (a gapped draft cache on resumed prompts, and less log noise) and the
 > [recommendation to run Swift 1.5 as the primary checkpoint](RECOMMENDATION-SWIFT.md), which
 > [`bwe_run.sh`](bwe_run.sh) already does by default. Built and run on one V100 32 GB under WSL2, CUDA 12.8,
-> `sm_70`.
+> `sm_70`. It also runs **Muse-Glimmer-1.5-30B** (`UD-Q4_K_XL`) with its DFlash2 `Q4_K_M` drafter — see
+> [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b-dflash2-volta-qpn), [`install_muse_glimmer.sh`](install_muse_glimmer.sh)
+> and [`bwe_run_muse.sh`](bwe_run_muse.sh).
 
 A fork of [bitexploder/llama-superfast-v100](https://github.com/bitexploder/llama-superfast-v100), the llama.cpp fork
 tuned for the Tesla V100 (Volta, `sm_70`), made for **one V100 card**, a **single user**, **up to four concurrent slots**
@@ -27,6 +29,85 @@ tensor parallel, Qwen3.8-Flash-Next) is documented in
 
 Part of this work was sponsored by [Inscora](https://inscora.com). If you are an MSP or MSSP and want to offer cyber
 insurance services to your clients, have a look at [inscora.com](https://inscora.com).
+
+## Muse-Glimmer-1.5-30B (DFlash2, Volta QPN)
+
+[`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) as
+`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (14.6 GiB, every trunk weight Q4_K) with the
+`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` drafter (1.75 GiB, 5 layers, block size 16, selector top-k 16,
+`target_layers = [2, 14, 26, 38, 50]`). Architecture `muse-glimmer`: dense 30B, 52 layers, hidden 6656,
+FFN 19968, 32/2 GQA heads (16:1), head_dim 128, `[L,L,L,G]` SWA-2048 on 39 layers + 13 global, gated
+attention, logit scale 0.196, softcap 20.
+
+### Install
+
+```bash
+./install_muse_glimmer.sh                 # downloads target + draft into ./models, verifies size + SHA-256
+./install_muse_glimmer.sh --build         # also configures/builds build/bin/llama-server if needed
+./install_muse_glimmer.sh --vision        # also downloads mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf (~1.55 GiB)
+./install_muse_glimmer.sh --models-dir /path/to/models --no-build --no-verify
+```
+
+The installer uses `aria2c` when available (16 connections), else `hf download`, `huggingface-cli` or `curl`;
+it verifies the exact byte sizes and SHA-256 (`--no-verify` skips the hash), and builds `llama-server` only
+when the binary is missing or `--build` is given. If `build/bin/llama-server` is missing, build it with the
+line from [Build](#build).
+
+### Run
+
+```bash
+./bwe_run_muse.sh                         # 262144 ctx, 4 slots unified, f16 KV, DFlash2 n-max 7, port 8084
+BWE_PORT=9090 BWE_CTX=131072 ./bwe_run_muse.sh
+BWE_MODELS_DIR=/home/andre/models ./bwe_run_muse.sh
+```
+
+Environment: `BWE_MODELS_DIR` (default `models`), `BWE_BIN` (default `build/bin/llama-server`), `BWE_PORT`
+(default 8084), `BWE_CTX`, `BWE_UB`, `BWE_NMAX`, and `BWE_MMPROJ` (path to the vision projector, adds
+`--mmproj`). The KV cache is `f16` on purpose: at 262,144 tokens the 13 full-attention layers need only
+~4.3 GiB, and a `q8_0` cache for this architecture would take the generic F16-copy attention path on Volta.
+
+### Measured on a V100-SXM2-32GB (WSL2, CUDA 12.8, greedy)
+
+| Test | Prefill | Decode | Draft acceptance |
+|---|---:|---:|---:|
+| Stock llama.cpp (no DFlash2, no QPN routes), 773 T | 928 tok/s | 40.8 tok/s | — |
+| BWE Muse, 2737-T prompt, 16K / 1 slot | **1236 tok/s** | **94.8 tok/s** | 0.41 (mean len 3.85) |
+| BWE Muse, 2737-T prompt, 262K / 4 slots | **1185 tok/s** | **93.4 tok/s** | 0.41 |
+| BWE Muse, 4919-T prompt | 1224 tok/s | **107.9 tok/s** | 0.50 (mean len 4.50) |
+| BWE Muse, 19100-T prompt | 1212 tok/s | 50.5 tok/s* | 0.18* |
+| BWE Muse, chat 169-T prompt (ATEM tool call) | 287 tok/s | **105.9 tok/s** | 0.50 |
+| Reference: Qwen3.8-27B `UD-Q4_K_S` + DFlash2, same host and prompt | 1185 tok/s | 71.0 tok/s | 0.31 |
+
+\* The synthetic 19K prompt has unusually low draft acceptance; the time per verify round stays ~44 ms.
+Compared with stock llama.cpp on the short prompt, BWE gives **2.6× decode** (37.5 → 94.8 tok/s) and
+**1.3× prefill** (928 → 1236 tok/s); against Qwen3.8-27B on the same host and prompt, Muse is +4 % prefill
+and +33 % decode.
+
+- **262144 ctx / 4 slots:** 22.7 GiB VRAM at start, 24.0 GiB under four concurrent requests (~8 GiB spare
+  of 32.8 GiB). Four simultaneous 756-T prompts reached 57–58 tok/s aggregate in this test mix, with
+  individual slots at 120–175 tok/s depending on acceptance.
+- **n-max 7** is the optimum on this card; n-max 15 raises mean accepted length from 3.85 to 4.54 but the
+  16-row verify/draft step costs more overall (90.3 vs 94.8 tok/s on the 2737-T prompt).
+
+### What BWE adds for Muse-Glimmer
+
+- **Volta QPN tensor-core matvec routes** for every Muse shape, target and draft: ffn gate/up
+  (`19968×6656`), ffn down (`6656×19968`), q/gate (`4096×6656`), o (`6656×4096`), k/v (`256×6656`),
+  output head (`202048×6656`), draft k/v (`1024×6656`) and draft fc (`6656×33280`), with splits swept at
+  widths 1–4 / 5–8 / 9–16 (q/gate 42.3 → 28.3 µs, k/v 33.8 → 14.3 µs, ffn down 132.8 → 105.5 µs,
+  draft k/v 37.3 → 16.4 µs at 8 rows). Switches: `LLAMA_QPN_MUSE=0`, `LLAMA_QPN_MUSE_KV=0`,
+  `LLAMA_QPN_MUSE_HEAD=0`, `LLAMA_QPN_SHAPE_CFG="N,K,S,R,P,stage,mode;..."`.
+- **DFlash2 features stay on the device**, and the prefill injection plan trims to the SWA window + marks
+  (4095 of 19100 rows instead of the whole prompt). A server fix trims the target tail before
+  `prefill_plan` so a fresh prompt on a reused slot is not mistaken for a resumed prefix.
+- **Unified-KV per-batch window and cell placement** are enabled for `muse-glimmer` (as for `qwen35`).
+- **Jinja fixes** for the Muse-Glimmer 1.5 template: test arguments (`is sameas false`), `unique`,
+  object `iterable`, unary precedence — chat, reasoning effort and ATEM tool calls work.
+- The two-user scheduler (`LLAMA_TU`) stays off for Muse: it requires `llama_memory_hybrid` / layer
+  groups, while Muse uses the ISWA KV cache. Concurrent slots still batch normally.
+
+The engine changes are in `common/jinja/{parser,value}.cpp`, `ggml/src/ggml-cuda/mmvq-qpn.cu`,
+`src/llama-kv-cache.cpp` and `tools/server/server-context.cpp`.
 
 ## What this fork adds
 
@@ -156,6 +237,9 @@ Put the files flat in `./models` (move `MTP/mtp-Qwen3.8-27B-Q4_0.gguf` up). DFla
 head reads that file's rows. The draft vocabulary ranking, `models/draft-vocab-qwen3.8-27b.txt`, ships in this
 repository.
 
+For **Muse-Glimmer-1.5-30B** (`UD-Q4_K_XL` + `dflash-...-Q4_K_M`), use `./install_muse_glimmer.sh` and
+`./bwe_run_muse.sh`; see [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b-dflash2-volta-qpn) above.
+
 ## Run
 
 One card, four slots, DFlash2, one 262,144-token pool:
@@ -278,8 +362,9 @@ LLAMA_DFLASH2_HEAD_FILE=models/mtp-Qwen3.8-27B-Q4_0.gguf LLAMA_SPEC_DRAFT_VOCAB_
 
 ## Known limits
 
-- Tested only on V100 PCIe 32 GB with Qwen3.8-27B. The window and placement changes are on for the qwen35 model line
-  only.
+- Tested on V100 PCIe 32 GB with Qwen3.8-27B and on V100-SXM2 32 GB with Muse-Glimmer-1.5-30B. The window and
+  placement changes are on for the qwen35 model line and for muse-glimmer (see
+  [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b-dflash2-volta-qpn)).
 - Combined decode tops out near 130–160 tok/s with four slots: a verify step costs about the same up to 8 rows, so the
   slots share 16 verify rows a step ([§12](CHANGES.md#12-four-slots-the-verify-rows-budgeted-the-draft-one-width-at-a-time)), and each slot drafts less when more generate.
 - Four slots at 262,144 tokens (the model's training context) use ~32.3 GB of the card's 32.5 under BetterBench. The

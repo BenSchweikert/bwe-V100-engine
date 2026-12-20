@@ -6210,6 +6210,11 @@ private:
                                         marks.push_back(m);
                                     }
                                 }
+                                // the plan reads the target's sequence end to tell a resumed prefix from a fresh prompt; trim the
+                                // cached tail here (the prompt trim below runs after this block) so a reused slot does not look resumed
+                                if (!slot.ridgefill_sweep) {
+                                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                                }
                                 common_speculative_prefill_plan(spec.get(), slot.id, n_end, marks);
                             }
                         }
