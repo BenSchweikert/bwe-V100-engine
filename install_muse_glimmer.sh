@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Muse-Glimmer-1.5-30B (UD-Q4_K_XL) and its DFlash2 Q4_K_M drafter for the BWE V100 engine.
+# Install Muse-Glimmer-1.5-30B (UD-Q4_K_XL, or UD-Q5_K_XL with --quality) and its DFlash2 Q4_K_M drafter for the BWE V100 engine.
 #
 # Downloads the two GGUF files from unsloth/Muse-Glimmer-1.5-30B-GGUF, verifies size and SHA-256,
 # and builds build/bin/llama-server when it is missing (or when --build is given).
@@ -9,6 +9,7 @@
 #
 # Options:
 #   --models-dir DIR   where the GGUF files go (default: ./models, or $BWE_MODELS_DIR)
+#   --quality          install UD-Q5_K_XL instead of UD-Q4_K_XL (bwe_run_muse_quality.sh, 262K context)
 #   --vision           also download mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
 #   --build            always (re)configure and build llama-server
 #   --no-build         do not build the engine
@@ -25,6 +26,9 @@ HF_REPO="unsloth/Muse-Glimmer-1.5-30B-GGUF"
 TARGET_FILE="Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
 TARGET_SIZE=15686273120
 TARGET_SHA="638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"
+Q5_FILE="Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf"
+Q5_SIZE=21777060128
+Q5_SHA="875403b2b9fa8764ad62953b323f196814361ef3067f50e645f329f31869cb54"
 DRAFT_FILE="dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
 DRAFT_SIZE=1883987232
 DRAFT_SHA="06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"
@@ -33,6 +37,7 @@ MMPROJ_SIZE=1664293824
 MMPROJ_SHA="117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629"
 
 MODELS_DIR=${BWE_MODELS_DIR:-"$REPO/models"}
+QUALITY=0
 WITH_VISION=0
 DO_VERIFY=1
 BUILD_MODE=auto
@@ -42,6 +47,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --models-dir) MODELS_DIR=$2; shift 2 ;;
         --models-dir=*) MODELS_DIR=${1#*=}; shift ;;
+        --quality) QUALITY=1; shift ;;
         --vision) WITH_VISION=1; shift ;;
         --build) BUILD_MODE=force; shift ;;
         --no-build) BUILD_MODE=never; shift ;;
@@ -54,6 +60,12 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
     esac
 done
+
+if [ "$QUALITY" = "1" ]; then
+    TARGET_FILE=$Q5_FILE
+    TARGET_SIZE=$Q5_SIZE
+    TARGET_SHA=$Q5_SHA
+fi
 
 # Optional token/env like the root launcher: .env is gitignored.
 if [ -f "$REPO/.env" ]; then
@@ -176,8 +188,10 @@ if [ "$engine_ok" = "1" ]; then
 else
     echo "Models installed. Build the engine first (or rerun with --build), then start it with:"
 fi
+LAUNCHER="./bwe_run_muse.sh"
+[ "$QUALITY" = "1" ] && LAUNCHER="./bwe_run_muse_quality.sh"
 if [ "$MODELS_DIR" = "$REPO/models" ]; then
-    echo "  ./bwe_run_muse.sh"
+    echo "  $LAUNCHER"
 else
-    echo "  BWE_MODELS_DIR=\"$MODELS_DIR\" ./bwe_run_muse.sh"
+    echo "  BWE_MODELS_DIR=\"$MODELS_DIR\" $LAUNCHER"
 fi

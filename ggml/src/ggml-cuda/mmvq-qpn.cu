@@ -277,16 +277,33 @@ static const qpn_route qpn_routes[] = {
     { GGML_TYPE_IQ4_XS, 10240, 5120 }, // GDN qkv           0.131 -> 0.123
 };
 
-// Muse-Glimmer-1.5-30B (UD-Q4_K_XL is all Q4_K): hidden 6656, ffn 19968, 32/2 heads, head_dim 128. The shapes that
-// dominate a decode/verify round are routed; LLAMA_QPN_MUSE=0 leaves them all out, LLAMA_QPN_MUSE_KV=0 leaves out the
-// 256-row k/v (latency-bound on the tensor-core product), LLAMA_QPN_MUSE_HEAD=0 the output head.
+// Muse-Glimmer-1.5-30B: hidden 6656, ffn 19968, 32/2 heads, head_dim 128. UD-Q4_K_XL is all Q4_K; UD-Q5_K_XL
+// mixes Q5_K/Q6_K/Q8_0 on the same shapes (Q5_K ffn gate/up and down, Q6_K ffn/q/gate/o/k/v, Q8_0 q/gate/o/k/v
+// and some ffn down). The shapes that dominate a decode/verify round are routed for every such type;
+// LLAMA_QPN_MUSE=0 leaves them all out, LLAMA_QPN_MUSE_KV=0 leaves out the 256-row k/v (latency-bound on the
+// tensor-core product), LLAMA_QPN_MUSE_HEAD=0 the output head.
 static const qpn_route qpn_routes_muse[] = {
     { GGML_TYPE_Q4_K,  19968,  6656 }, // ffn gate, up
+    { GGML_TYPE_Q5_K,  19968,  6656 },
+    { GGML_TYPE_Q6_K,  19968,  6656 },
     { GGML_TYPE_Q4_K,   6656, 19968 }, // ffn down
+    { GGML_TYPE_Q5_K,   6656, 19968 },
+    { GGML_TYPE_Q6_K,   6656, 19968 },
+    { GGML_TYPE_Q8_0,   6656, 19968 },
     { GGML_TYPE_Q4_K,   4096,  6656 }, // attn q, gate
+    { GGML_TYPE_Q5_K,   4096,  6656 },
+    { GGML_TYPE_Q6_K,   4096,  6656 },
+    { GGML_TYPE_Q8_0,   4096,  6656 },
     { GGML_TYPE_Q4_K,   6656,  4096 }, // attn out
+    { GGML_TYPE_Q5_K,   6656,  4096 },
+    { GGML_TYPE_Q6_K,   6656,  4096 },
+    { GGML_TYPE_Q8_0,   6656,  4096 },
     { GGML_TYPE_Q4_K, 202048,  6656 }, // output head
+    { GGML_TYPE_Q5_K, 202048,  6656 },
     { GGML_TYPE_Q4_K,    256,  6656 }, // attn k, v (LLAMA_QPN_MUSE_KV=0: off)
+    { GGML_TYPE_Q5_K,    256,  6656 },
+    { GGML_TYPE_Q6_K,    256,  6656 },
+    { GGML_TYPE_Q8_0,    256,  6656 },
 };
 
 // the same rule after the register ring and the shared prep (n-max 3, rejection sampling, the 98,304-token
@@ -474,12 +491,13 @@ static const qpn_cfg_0091 qpn_cfgs_0091[] = {
     { GGML_TYPE_Q6_K,   5120,  6144, { 8, 1, 1, 0, 3 } }, // GDN out, attn out: Q6_K 39.8 -> 35.3
     { GGML_TYPE_COUNT,  5120,  6144, { 4, 1, 2, 0, 3 } }, //                    Q5_K 36.0 -> 33.4, IQ4_XS 31.2 -> 29.2
     { GGML_TYPE_COUNT, 248320, 5120, { 4, 2, 1, 0, 3 } }, // the output head: Q6_K 1220.7 -> 1209.0 (streamed at A's 1,4: 1273.9)
-    // Muse-Glimmer-1.5-30B (Q4_K), 1 to 4 tokens
-    { GGML_TYPE_Q4_K,   19968,  6656, { 2, 4, 1, 1, 3 } }, // ffn gate, up
-    { GGML_TYPE_Q4_K,    6656, 19968, { 4, 1, 2, 0, 3 } }, // ffn down
-    { GGML_TYPE_Q4_K,    4096,  6656, { 8, 1, 1, 0, 3 } }, // attn q, gate
-    { GGML_TYPE_Q4_K,    6656,  4096, { 8, 1, 1, 0, 3 } }, // attn out
-    { GGML_TYPE_Q4_K,     256,  6656, { 8, 1, 4, 0, 3 } }, // attn k, v
+    // Muse-Glimmer-1.5-30B, 1 to 4 tokens: the same split for every K-quant type the checkpoints use
+    // (Q4_K/Q5_K/Q6_K/Q8_0; type GGML_TYPE_COUNT)
+    { GGML_TYPE_COUNT,  19968,  6656, { 2, 4, 1, 1, 3 } }, // ffn gate, up
+    { GGML_TYPE_COUNT,   6656, 19968, { 4, 1, 2, 0, 3 } }, // ffn down
+    { GGML_TYPE_COUNT,   4096,  6656, { 8, 1, 1, 0, 3 } }, // attn q, gate
+    { GGML_TYPE_COUNT,   6656,  4096, { 8, 1, 1, 0, 3 } }, // attn out
+    { GGML_TYPE_COUNT,    256,  6656, { 8, 1, 4, 0, 3 } }, // attn k, v
     { GGML_TYPE_Q4_K,    1024,  6656, { 4, 1, 4, 0, 3 } }, // draft attn k, v
     { GGML_TYPE_Q4_K,    6656, 33280, { 8, 1, 1, 0, 3 } }, // draft fc
 };
@@ -512,12 +530,12 @@ static const qpn_cfg_0091 qpn_cfgs_0095[] = {
     { GGML_TYPE_IQ4_XS,  5120,  6144, { 4, 1, 1, 0, 0 } }, // GDN out, attn out, IQ4_XS: the whole-superblock kernel, 32.9 (streamed at best 33.9; at 5 tokens 32.7 against 33.8)
     { GGML_TYPE_COUNT,   5120,  6144, { 4, 1, 1, 0, 2 } }, //                    Q5_K 42.7 -> 36.3, Q6_K 44.3 -> 36.4, Q4_K 37.4 -> 30.2
     { GGML_TYPE_COUNT, 248320,  5120, { 4, 2, 1, 0, 2 } }, // the output head: Q6_K 1375.8 -> 1268.7 (at 5 tokens 1361.5 -> 1216.5)
-    // Muse-Glimmer-1.5-30B (Q4_K), widths 5 to 8 and (via config16) 9 to 16
-    { GGML_TYPE_Q4_K,   19968,  6656, { 2, 4, 1, 0, 2 } }, // ffn gate, up (106.5 us, 702 GB/s at 8 rows)
-    { GGML_TYPE_Q4_K,    6656, 19968, { 8, 1, 1, 0, 3 } }, // ffn down (105.5 us, 709 GB/s)
-    { GGML_TYPE_Q4_K,    4096,  6656, { 8, 1, 1, 0, 2 } }, // attn q, gate (28.3 us against 42.3 of 4,2)
-    { GGML_TYPE_Q4_K,    6656,  4096, { 8, 1, 1, 0, 3 } }, // attn out (28.3 us)
-    { GGML_TYPE_Q4_K,     256,  6656, { 8, 1, 4, 0, 3 } }, // attn k, v (14.3 us)
+    // Muse-Glimmer-1.5-30B, widths 5 to 8 and (via config16) 9 to 16, for every K-quant type the checkpoints use
+    { GGML_TYPE_COUNT,  19968,  6656, { 2, 4, 1, 0, 2 } }, // ffn gate, up (Q4_K 106.5 us, 702 GB/s at 8 rows)
+    { GGML_TYPE_COUNT,   6656, 19968, { 8, 1, 1, 0, 3 } }, // ffn down (Q4_K 105.5 us, 709 GB/s)
+    { GGML_TYPE_COUNT,   4096,  6656, { 8, 1, 1, 0, 2 } }, // attn q, gate (Q4_K 28.3 us against 42.3 of 4,2)
+    { GGML_TYPE_COUNT,   6656,  4096, { 8, 1, 1, 0, 3 } }, // attn out (Q4_K 28.3 us)
+    { GGML_TYPE_COUNT,    256,  6656, { 8, 1, 4, 0, 3 } }, // attn k, v (Q4_K 14.3 us)
     { GGML_TYPE_Q4_K,    1024,  6656, { 4, 1, 4, 0, 3 } }, // draft attn k, v (16.4 us, mode 5)
     { GGML_TYPE_Q4_K,    6656, 33280, { 8, 1, 1, 0, 3 } }, // draft fc (166.2 us, 750 GB/s)
 };

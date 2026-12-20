@@ -71,14 +71,16 @@ Something to keep in mind: `grep WRN` is no longer a way to find these. Use `-v`
 
 ## 4. Muse-Glimmer-1.5-30B support (`common/jinja/*`, `mmvq-qpn.cu`, `llama-kv-cache.cpp`, `server-context.cpp`)
 
-Added for `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`UD-Q4_K_XL`) with the DFlash2 `Q4_K_M` drafter; see
+Added for `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`UD-Q4_K_XL`, and `UD-Q5_K_XL` via `--quality` /
+`bwe_run_muse_quality.sh`) with the DFlash2 `Q4_K_M` drafter; see
 [`README.md`](README.md#muse-glimmer-15-30b-dflash2-volta-qpn) and [`install_muse_glimmer.sh`](install_muse_glimmer.sh).
 
 * **`ggml/src/ggml-cuda/mmvq-qpn.cu`**: routes for all Muse shapes (target and draft), swept QPN splits at
   1–4 / 5–8 / 9–16 tokens, and `LLAMA_QPN_SHAPE_CFG` override. Example at 8 rows: q/gate
   `4096×6656` 42.3 → 28.3 µs, k/v `256×6656` 33.8 → 14.3 µs, ffn down `6656×19968` 132.8 → 105.5 µs,
-  draft k/v `1024×6656` 37.3 → 16.4 µs. Switches: `LLAMA_QPN_MUSE=0`, `LLAMA_QPN_MUSE_KV=0`,
-  `LLAMA_QPN_MUSE_HEAD=0`.
+  draft k/v `1024×6656` 37.3 → 16.4 µs. The target routes cover Q4_K, Q5_K, Q6_K and Q8_0 (the
+  `UD-Q5_K_XL` mix) with the same splits; `UD-Q4_K_XL` draft routes stay Q4_K. Switches:
+  `LLAMA_QPN_MUSE=0`, `LLAMA_QPN_MUSE_KV=0`, `LLAMA_QPN_MUSE_HEAD=0`, `LLAMA_MMVQ_QPN=<bitmask>`.
 * **`src/llama-kv-cache.cpp`**: the unified-KV per-batch window and cell placement also cover
   `LLM_ARCH_MUSE_GLIMMER` (not only the qwen35 line).
 * **`common/jinja/{parser,value}.cpp`**: test arguments (`is sameas false`), `unique(case_sensitive=...)`,
@@ -91,6 +93,10 @@ Added for `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`UD-Q4_K_XL`) with the DFlash2 `Q
 Measured on V100-SXM2-32GB, greedy, n-max 7, 262144 ctx / 4 slots (22.7 GiB start, 24.0 GiB under load):
 2737-T prompt prefill 1185 tok/s / decode 93.4 tok/s (accept 0.41); 4919-T prompt prefill 1224 /
 decode 107.9 tok/s (accept 0.50); chat 169-T prompt decode 105.9 tok/s.
+
+`UD-Q5_K_XL` Quality (`bwe_run_muse_quality.sh`, 262144 ctx / 4 slots, 27.5 GiB start, 28.6 GiB under four
+concurrent requests): 1256-T prompt prefill 1093 tok/s / decode 100.2 tok/s (accept 0.57); 4460-T prompt
+prefill 1200 tok/s / decode 104.1 tok/s (accept 0.61); 4 concurrent 720-T prompts 54.3 tok/s aggregate.
 
 ## Building
 
