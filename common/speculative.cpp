@@ -1503,70 +1503,79 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            // the draft cache cannot hold a gap (llama_decode requires Y = X + 1): a sequence that does not continue
-            // where the draft ends restarts there, its earlier rows are stale anyway
-            {
-                const llama_pos pos_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                const llama_pos pos_new = batch_in.pos[rows.front()];
-                if (pos_dft >= 0 && pos_new != pos_dft + 1) {
-                    LOG_WRN("%s: seq %d: the draft cache ends at %d, the next injected row is at %d - restarting the sequence\n",
-                            __func__, (int) seq_id, (int) pos_dft, (int) pos_new);
-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-                }
-            }
-
+            // the draft cache cannot hold a gap (llama_decode requires Y = X + 1), and one target ubatch can select
+            // several disjoint windows (e.g. around multiple prompt marks): inject each contiguous run separately and
+            // restart the draft sequence when the next run does not continue where the previous one ended
             const int32_t n_keep = (int32_t) rows.size();
 
-            for (int32_t offset = 0; offset < n_keep; offset += n_ubatch) {
-                const int32_t n_chunk = std::min(n_ubatch, n_keep - offset);
+            for (int32_t offset = 0; offset < n_keep; ) {
+                int32_t run_end = offset + 1;
+                while (run_end < n_keep && batch_in.pos[rows[run_end]] == batch_in.pos[rows[run_end - 1]] + 1) {
+                    ++run_end;
+                }
 
-                // gather target features per extract layer; the fused decode encodes and
-                // injects them into the K/V cache at the target positions
-                batch_inject.n_tokens = n_chunk;
-                if (!dev) {
-                    for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                        const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
-                        if (!layer) {
-                            GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
-                        }
-                        for (int32_t i = 0; i < n_chunk; ++i) {
-                            float       * dst = batch_inject.embd + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                            const float * src = layer + (size_t) rows[offset + i] * n_embd_tgt;
-                            std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
-                        }
+                {
+                    const llama_pos pos_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    const llama_pos pos_new = batch_in.pos[rows[offset]];
+                    if (pos_dft >= 0 && pos_new != pos_dft + 1) {
+                        LOG_WRN("%s: seq %d: the draft cache ends at %d, the next injected row is at %d - restarting the sequence\n",
+                                __func__, (int) seq_id, (int) pos_dft, (int) pos_new);
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                     }
                 }
 
-                for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.pos[rows[offset + i]];
-                    batch_inject.pos[i] = p;
-                    if (is_mrope) {
-                        batch_inject.pos[1 * n_chunk + i] = p;
-                        batch_inject.pos[2 * n_chunk + i] = p;
-                        batch_inject.pos[3 * n_chunk + i] = 0;
+                for (int32_t run_off = offset; run_off < run_end; run_off += n_ubatch) {
+                    const int32_t n_chunk = std::min(n_ubatch, run_end - run_off);
+
+                    // gather target features per extract layer; the fused decode encodes and
+                    // injects them into the K/V cache at the target positions
+                    batch_inject.n_tokens = n_chunk;
+                    if (!dev) {
+                        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                            const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                            if (!layer) {
+                                GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                            }
+                            for (int32_t i = 0; i < n_chunk; ++i) {
+                                float       * dst = batch_inject.embd + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                                const float * src = layer + (size_t) rows[run_off + i] * n_embd_tgt;
+                                std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                            }
+                        }
                     }
-                    batch_inject.n_seq_id[i]  = 1;
-                    batch_inject.seq_id[i][0] = seq_id;
-                    batch_inject.logits[i]    = false;
-                    // the graph reads only the features, but the batch parser still validates the ids
-                    if (batch_inject.token) {
-                        batch_inject.token[i] = batch_in.token ? batch_in.token[rows[offset + i]] : 0;
+
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const llama_pos p = batch_in.pos[rows[run_off + i]];
+                        batch_inject.pos[i] = p;
+                        if (is_mrope) {
+                            batch_inject.pos[1 * n_chunk + i] = p;
+                            batch_inject.pos[2 * n_chunk + i] = p;
+                            batch_inject.pos[3 * n_chunk + i] = 0;
+                        }
+                        batch_inject.n_seq_id[i]  = 1;
+                        batch_inject.seq_id[i][0] = seq_id;
+                        batch_inject.logits[i]    = false;
+                        // the graph reads only the features, but the batch parser still validates the ids
+                        if (batch_inject.token) {
+                            batch_inject.token[i] = batch_in.token ? batch_in.token[rows[run_off + i]] : 0;
+                        }
+                    }
+                    if (dev) {
+                        llama_set_embeddings_layer_inp_dev_select(ctx_tgt, rows.data() + run_off, n_chunk);
+                        llama_set_inject_dev(ctx_dft, true);
+                    }
+                    const int32_t rc = llama_decode(ctx_dft, batch_inject);
+                    if (dev) {
+                        llama_set_inject_dev(ctx_dft, false);
+                        llama_set_embeddings_layer_inp_dev_select(ctx_tgt, nullptr, 0);
+                    }
+                    if (rc != 0) {
+                        LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) run_off);
+                        return false;
                     }
                 }
-                if (dev) {
-                    llama_set_embeddings_layer_inp_dev_select(ctx_tgt, rows.data() + offset, n_chunk);
-                    llama_set_inject_dev(ctx_dft, true);
-                }
-                const int32_t rc = llama_decode(ctx_dft, batch_inject);
-                if (dev) {
-                    llama_set_inject_dev(ctx_dft, false);
-                    llama_set_embeddings_layer_inp_dev_select(ctx_tgt, nullptr, 0);
-                }
-                if (rc != 0) {
-                    LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
-                    return false;
-                }
+                offset = run_end;
             }
         }
 
