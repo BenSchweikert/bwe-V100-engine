@@ -87,6 +87,49 @@ loading the draft above 262144; without fitting 524288 loads cleanly). The KV ca
 at 524,288 tokens the 13 full-attention layers need ~6.5 GiB, and a `q8_0` cache for this architecture would
 take the generic F16-copy attention path on Volta.
 
+### Experimental: RidgeFill for Q4 (`UD-Q4_K_XL`) — default OFF
+
+RidgeFill is an **experimental, opt-in** option for the Q4 profile (`UD-Q4_K_XL`, 524288 ctx) to speed up
+long-prompt prefill (stock prefill drops to ~400–600 tok/s at large contexts on the V100). It is **off by
+default** in `bwe_run_muse.sh` / `bwe_run_muse_quality.sh`; enable it with
+`bwe_run_muse_ridgefill.sh` (or the `start.bat` profile `[E] BWE Muse RF`,
+`run_bwe_muse_ridgefill.bat`):
+
+```bash
+./bwe_run_muse_ridgefill.sh        # Q4 + DFlash2 + RidgeFill, 524288 ctx, 4 slots, tail 20480, from 60K prompt tokens
+# manual equivalent:
+#   --ridgefill models/ridgefill-projector-muse-q5-kv-S16.gguf --ridgefill-mode speed
+#   --ridgefill-tail 20480 --ridgefill-min-prompt 60000
+```
+
+- **Only from 60K:** the engine clamps `ridgefill_min_prompt` to **60000** for `muse-glimmer`; shorter prompts
+  run exact. Speed mode only (`quality`/`quality+qattn` are refused for Muse).
+- **Projector:** `ridgefill-projector-muse-q5-kv-S16.gguf` (31 MB; 9 Q8_0 maps for the late global layers
+  19,23,…,51, predicting **K/V directly** — 512 values per layer — instead of the 6656-d hidden state;
+  split 16, fitted on 147,456 tokens; validation cos 0.835 / R² 0.587). Prebuilt in the release below.
+- **Quality (Top-1 agreement vs stock, `llama-ridgefill-score`):** 18K doc, tail 8192: **96.9 %**
+  (mean KL 0.0097); 33K doc, tail 8192: **94.9 %**; 61K doc, tail 20480: **95.1 %** (mean KL 0.0322).
+  The approximation is not exact — A/B check benchmark-critical runs or leave RidgeFill off.
+- **Prefill (Q5_K_XL, 262K, 1 slot, ub 2048; earlier tail-4096 sweep):** 41.6K tokens 1133 → 2705 tok/s
+  (2.39×), 83.3K 918 → 2617 (2.85×), 125K 704 → 2136 (3.04×), 250K ~400–500 → 1668 (3–4×). Q4 512K with
+  RidgeFill loads at 27.5 GiB start / 28.8 GiB under load.
+- **Follow-up prefills:** the shared RidgeFill cache-reuse fixes from the 27B path are in (`78bebea`,
+  `a27a2cf`, `0eb1f47`). Tested on a 71K prompt: +7/+6-token follow-ups reused all 71,208 cached tokens
+  (126–134 ms, "filling nothing"); a +10.7K-token append filled only `[71202, 73693)` and computed the rest
+  exact — no sweep, no async/deferred job.
+- **Prebuilt release:** https://github.com/andreasknopke/bwe-V100-engine/releases/tag/build-2026-12-20-ridgefill
+  (`bwe-v100-linux-x64-cuda12.8-ridgefill.tar.gz` + `ridgefill-projector-muse-q5-kv-S16.gguf`).
+
+### Volta HMMA prompt attention for Muse (D=128, GQA 16)
+
+A dedicated template route in `fattn-mma-f16.cuh` / `fattn.cu` packs all **16 query heads per KV head**
+(`ncols2=16`, 8 query tokens, `ncols=128`, 256 threads) into one Volta HMMA block for prompt-width calls
+(`Q->ne[1] > 8`, D=128, F16 KV, GQA ratio multiple of 16). Each KV head is then streamed once per 8 query
+tokens instead of twice through the previous `ncols2=8` path; `LLAMA_FATTN_GQA16=0` restores the old path.
+Measured on a 33,146-token Muse document (`llama-ridgefill-score --mode off`, same NLL 2.307386 both arms):
+**50.3 s → 41.4 s (−17.6 % prefill time)**. It applies to stock and RidgeFill runs alike (RidgeFill still
+skips the late global attention entirely for filled prefix rows).
+
 ### Measured on a V100-SXM2-32GB (WSL2, CUDA 12.8, greedy)
 
 | Test | Prefill | Decode | Draft acceptance |
