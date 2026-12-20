@@ -343,7 +343,7 @@ llama_context::llama_context(
     cparams.warmup                  = false;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
-    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -1716,12 +1716,12 @@ bool llama_context::copy_layer_inp_dev(uint32_t slot, const ggml_tensor * dst, s
     return true;
 }
 
-void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
-    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input source) {
+    LLAMA_LOG_DEBUG("%s: lid = %u, source = %d\n", __func__, lid, (int) source);
 
     GGML_ASSERT(lid <= model.hparams.n_layer());
 
-    cparams.embeddings_layer_inp[lid] = enable;
+    cparams.embeddings_layer_inp[lid] = source;
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
@@ -5705,6 +5705,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     } else if (model.arch == LLM_ARCH_HRM_TEXT) {
         // the 128-slot looped graph needs roughly one stack per token budget
         res = std::max<uint32_t>(n_tokens * 80, 64u * model.n_tensors());
+    } else if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // every cache slot has its own conv stream, the K/V/attn/ffn stacks are ~40 nodes per slot
+        res = std::max<uint32_t>(n_tokens * 64, 64u * model.n_tensors());
     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_BAILINGMOE3 ||
@@ -7787,7 +7790,17 @@ bool llama_pipe_rows_independent(llama_context * ctx, int64_t n_more) {
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
-    ctx->set_embeddings_layer_inp(lid, value);
+    ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
+}
+
+// [PR33695] Qwen4-35B-A3B is the only target whose DFlash2 drafter was trained on the
+// block's attention-mix input; every other target keeps the stream mean.
+void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
+    const llama_model & target = ctx->get_model();
+    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP &&
+                          target.type == LLM_TYPE_35B_A3B &&
+                          variant == LLAMA_DFLASH_VARIANT_DFLASH2;
+    ctx->set_embeddings_layer_inp(lid, attn_mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, int32_t n_rows_max) {

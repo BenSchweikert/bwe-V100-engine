@@ -563,6 +563,8 @@ struct common_params {
     std::string ridgefill_path;               // RidgeFill projector, empty: off
     std::string ridgefill_mode       = "speed";
     int32_t     ridgefill_tail       = 0;     // 0: projector default
+    float       ridgefill_tail_frac  = 0.0f;  // > 0: the tail grows with the prompt (fraction of it), floor ridgefill_tail
+    int32_t     ridgefill_tail_max   = 0;     // cap for the fractional tail, 0: no cap
     int32_t     ridgefill_min_prompt = 8192;  // shorter prompts are not filled
     float       ridgefill_share      = -1;    // negative: projector default
     float       ridgefill_alpha      = -1;

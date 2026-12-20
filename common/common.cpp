@@ -1496,6 +1496,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             pimpl->context.reset();
             return;
         }
+        if (model->arch == LLM_ARCH_MUSE_GLIMMER && params.ridgefill_mode != "off" && params.ridgefill_mode != "speed") {
+            COM_ERR("%s", "RidgeFill for muse-glimmer supports the speed mode only (no quality row selection)\n");
+            pimpl->context.reset();
+            return;
+        }
+        // Muse-Glimmer: RidgeFill only pays off on long prompts; keep shorter prompts on the exact path
+        if (model->arch == LLM_ARCH_MUSE_GLIMMER && params.ridgefill_min_prompt < 60000) {
+            COM_INF("RidgeFill: muse-glimmer fills from 60000 prompt tokens on (min prompt raised from %d)\n", params.ridgefill_min_prompt);
+            params.ridgefill_min_prompt = 60000;
+        }
         pimpl->ridgefill.reset(params.ridgefill_stream_projector ? llama_ridgefill_init_streamed(model, params.ridgefill_path.c_str()) :
                 llama_ridgefill_init(model, params.ridgefill_path.c_str()));
         if (!pimpl->ridgefill) {
@@ -1816,6 +1826,20 @@ int32_t common_ridgefill_p_end(const common_params & params, int32_t n_prompt, i
         return 0;
     }
     if (n_tail <= 0) { throw std::invalid_argument("RidgeFill: projector tail_default has not been resolved"); }
+
+    // A fractional tail grows with the prompt, so the exact share of the context stays roughly constant instead of
+    // shrinking as the prompt gets longer. The floor is the plain tail: a short prompt keeps the same exact head start
+    // rather than losing it to a fraction of a small prompt. The cap keeps the fill worthwhile on very long prompts,
+    // where a constant share would eat the whole prefill gain. Ties into the cache bookkeeping: the tail is a function
+    // of the prompt only, so a given prompt always resolves to the same boundary.
+    if (params.ridgefill_tail_frac > 0.0f) {
+        int64_t dynamic = (int64_t) std::llround((double) params.ridgefill_tail_frac * (double) n_prompt);
+        dynamic = std::max<int64_t>(dynamic, n_tail);
+        if (params.ridgefill_tail_max > 0) {
+            dynamic = std::min<int64_t>(dynamic, params.ridgefill_tail_max);
+        }
+        n_tail = (int32_t) dynamic;
+    }
     return std::max(0, n_prompt - n_tail);
 }
 
@@ -2035,6 +2059,11 @@ void common_ridgefill_resolve(common_params & params, const llama_ridgefill * rf
     if (params.ridgefill_qattn_share < 0) { params.ridgefill_qattn_share = llama_ridgefill_qattn_default(rf); }
     if (params.ridgefill_tail < llama_ridgefill_tail_min(rf)) {
         throw std::invalid_argument("--ridgefill-tail is below this projector's tail_min");
+    }
+    // a fractional tail may never fall below the floor the user asked for, and a cap below the floor would leave the
+    // two settings fighting each other
+    if (params.ridgefill_tail_frac > 0.0f && params.ridgefill_tail_max > 0 && params.ridgefill_tail_max < params.ridgefill_tail) {
+        throw std::invalid_argument("--ridgefill-tail-max is below --ridgefill-tail, so no tail in [floor, cap] exists");
     }
     common_ridgefill_check_quality_alpha(params, params.ridgefill_mode);
     common_ridgefill_validate_options(params);
@@ -2457,9 +2486,11 @@ common_ridgefill_report common_ridgefill_get_report(const llama_model * model, c
         report.n_cached_exact_prefix = rows.size();
     }
     if (n_prompt == 0) { return report; }
-    require(model->arch == LLM_ARCH_LLAMA || model->arch == LLM_ARCH_QWEN3 || model->arch == LLM_ARCH_QWEN35,
-            "analytic MACs support llama, qwen3 and qwen35 only");
+    require(model->arch == LLM_ARCH_LLAMA || model->arch == LLM_ARCH_QWEN3 || model->arch == LLM_ARCH_QWEN35 ||
+            model->arch == LLM_ARCH_MUSE_GLIMMER,
+            "analytic MACs support llama, qwen3, qwen35 and muse-glimmer only");
     const auto & hp = model->hparams;
+    const bool muse = model->arch == LLM_ARCH_MUSE_GLIMMER;
     const uint32_t layers = hp.n_layer();
     const uint32_t split = rf ? llama_ridgefill_split(rf) : layers;
     require(split <= layers, "invalid split for analytic MACs");
@@ -2493,11 +2524,17 @@ common_ridgefill_report common_ridgefill_get_report(const llama_model * model, c
         } else {
             require(hp.n_embd_head_k(il) == hp.n_embd_head_v(il), "analytic attention requires equal key/value head widths");
             const double hq = hp.n_head(il), hkv = hp.n_head_kv(il), dim = hp.n_embd_head_k(il);
-            const double query = hidden * hq * dim * (model->arch == LLM_ARCH_QWEN35 ? 2 : 1);
+            const double query = hidden * hq * dim * ((model->arch == LLM_ARCH_QWEN35 || muse) ? 2 : 1);
             fill = 2 * hidden * hkv * dim;
             linear = query + fill + hidden * hq * dim;
-            context = hq * dim * n * (n + 1);
-            tail_context = hq * dim * (n - p) * (p + n + 1);
+            if (muse && hp.is_swa(il)) {
+                const double w = std::min<double>(n, hp.n_swa > 0 ? hp.n_swa : n);
+                context = hq * dim * n * 2 * w;
+                tail_context = hq * dim * (n - p) * 2 * w;
+            } else {
+                context = hq * dim * n * (n + 1);
+                tail_context = hq * dim * (n - p) * (p + n + 1);
+            }
             row_context = 2 * hq * dim * exact_keys;
             if (window_begin >= 0 && std::find(qattn_layers.begin(), qattn_layers.end(), il) != qattn_layers.end()) {
                 const double window = window_end - window_begin;
@@ -2520,7 +2557,8 @@ common_ridgefill_report common_ridgefill_get_report(const llama_model * model, c
         const double exact = n * (linear + mlp) + context;
         report.macs_exact += exact;
         report.macs_ridgefill += il < split ? exact :
-            (n - p) * (linear + mlp) + tail_context + filled * (fill + hidden * hidden) + r * (linear + mlp) + row_context;
+            (n - p) * (linear + mlp) + tail_context +
+            filled * ((muse && hp.is_swa(il)) ? 0.0 : (fill + hidden * hidden)) + r * (linear + mlp) + row_context;
     }
     report.macs_ridgefill += report.macs_s1_fill + report.macs_s1_probe + report.macs_vtail;
     require(std::isfinite(report.macs_exact) && std::isfinite(report.macs_ridgefill) && report.macs_exact > 0,

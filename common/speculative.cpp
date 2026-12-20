@@ -42,6 +42,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-eagle3",  COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
+    // PR #33695 spells the DFlash2 path without collapsing the generation suffix
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
@@ -1108,11 +1110,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     llama_token mask_token_id = 0;
 
     bool    is_dflash2     = false;
+    bool    is_dspine      = false;   // DSpine code bridge: its refinement tail publishes a lattice too
     bool    is_mrope       = false;
     int32_t selector_top_k = 0;
+    int32_t lattice_k      = 0;       // candidates per row in the published lattice (selector or tail)
 
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     const bool is_dspark;
+
+    // the Inkling2 DSpark drafter: its head chain runs in the draft graph and reads the block context from the
+    // target's anchor-row features, so it needs the device feature path
+    bool is_inkling2_dspark = false;
+    int32_t n_swa_ink = 0; // the Inkling2 drafter's sliding window (0 when unset)
+
+    // last decode's batch row of each sequence's anchor token, for the block-context feature copy
+    std::vector<int32_t> anchor_row;
 
     // dspark speculators
     bool sample_from_anchor = true;
@@ -1174,6 +1186,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         selector_top_k = llama_model_dflash_selector_top_k(model_dft);
         is_dflash2     = selector_top_k > 0;
+        is_inkling2_dspark = is_dspark && llama_model_dspark_context_rank(model_dft) > 0;
+        n_swa_ink = is_inkling2_dspark ? llama_model_n_swa(model_dft) : 0;
+        anchor_row.assign(n_seq, -1);
+        is_dspine      = llama_model_dspine_tail_top_k(model_dft) > 0;
+        lattice_k      = is_dflash2 ? selector_top_k : llama_model_dspine_tail_top_k(model_dft);
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
         // [TAG_DRAFT_VOCAB] LLAMA_DFLASH2_VOCAB (default 1; 0 = the full head): DFlash2's LM head over the draft
@@ -1258,8 +1275,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // turn on extraction of the target layers' input embeddings
+        // [PR33695] Qwen4 DFlash2 reads the block's attention-mix input, not the stream mean
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, (uint32_t) target_layer_ids[k],
+                    llama_model_dflash_variant(model_dft));
         }
 
         // [TAG_DFLASH2_FEAT_DEV] LLAMA_DFLASH2_FEAT_DEV (default 1): a target decode that is one ubatch keeps its layer inputs on
@@ -1275,16 +1294,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             for (uint32_t k = 1; k < target_layer_ids_n; ++k) {
                 ascending = ascending && target_layer_ids[k] > target_layer_ids[k - 1];
             }
-            feat_dev = is_dflash2 && ascending && (e == nullptr || atoi(e) != 0);
+            feat_dev = (is_dflash2 || is_dspine || is_inkling2_dspark) && ascending && (e == nullptr || atoi(e) != 0);
             if (feat_dev) {
                 llama_set_embeddings_layer_inp_dev(ctx_tgt, r ? atoi(r) : (int32_t) llama_n_ubatch(ctx_tgt));
             }
         }
 
-        // the prefill plan, LLAMA_DFLASH2_INJECT_WINDOW (default 1): only for a draft whose every layer is a sliding window
+        // the prefill plan, LLAMA_DFLASH2_INJECT_WINDOW (default 1): only for a draft whose every layer is a sliding
+        // window. The Inkling2 DSpark draft keeps a windowed KV ring even when it also has full layers, so its window
+        // counts too: without the plan every prefill ubatch injects rows the ring cannot hold, the truncation leaves a
+        // gap, and the draft wipes its cache and re-prefills once per ubatch
         {
             const char * e = getenv("LLAMA_DFLASH2_INJECT_WINDOW");
-            n_swa_dft = (e == nullptr || atoi(e) != 0) && llama_model_all_swa(model_dft) ? llama_model_n_swa(model_dft) : 0;
+            const bool win_dft = e == nullptr || atoi(e) != 0;
+            n_swa_dft = win_dft && llama_model_all_swa(model_dft) ? llama_model_n_swa(model_dft) : 0;
+            if (n_swa_dft == 0 && win_dft && is_inkling2_dspark && n_swa_ink > 0) {
+                n_swa_dft = n_swa_ink;
+            }
             plan_end.assign(n_seq, -1);
             plan_marks.assign(n_seq, {});
             plan_start.assign(n_seq, -1);
@@ -1293,7 +1319,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
+        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ lattice_k == 0);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 
@@ -1430,6 +1456,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
 
+            // the block context of the next draft round reads this sequence's anchor token: the last row of its range
+            anchor_row[seq_id] = i_batch_end[seq_id];
+
             // an M-RoPE image pins all its rows to one position, so a windowed draft
             // cache cannot free cells for it - skip it, the draft can jump over the gap
             const bool pos_pinned = batch_in.pos[i_batch_beg[seq_id]] == batch_in.pos[i_batch_end[seq_id]];
@@ -1456,6 +1485,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             if (rows.empty()) {
                 continue;
+            }
+
+            // [inkling2 dspark] the draft only attends a sliding window, so injecting more than one window is
+            // wasted work that also wraps its SWA ring. LLAMA_INKLING2_INJECT_ROWS: unset = one window,
+            // 0 = every row, N > 0 = N rows
+            if (is_inkling2_dspark) {
+                static const int64_t ink_rows = [] {
+                    const char * e = getenv("LLAMA_INKLING2_INJECT_ROWS");
+                    return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) -1;
+                }();
+                const size_t max_rows = ink_rows < 0 ? (size_t) std::max<int32_t>(64, n_swa_ink)
+                                      : ink_rows == 0 ? SIZE_MAX
+                                                      : (size_t) ink_rows;
+                if (rows.size() > max_rows) {
+                    rows.erase(rows.begin(), rows.end() - (std::ptrdiff_t) max_rows);
+                }
             }
 
             // the draft cache cannot hold a gap (llama_decode requires Y = X + 1): a sequence that does not continue
@@ -1503,6 +1548,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     batch_inject.n_seq_id[i]  = 1;
                     batch_inject.seq_id[i][0] = seq_id;
                     batch_inject.logits[i]    = false;
+                    // the graph reads only the features, but the batch parser still validates the ids
+                    if (batch_inject.token) {
+                        batch_inject.token[i] = batch_in.token ? batch_in.token[rows[offset + i]] : 0;
+                    }
                 }
                 if (dev) {
                     llama_set_embeddings_layer_inp_dev_select(ctx_tgt, rows.data() + offset, n_chunk);
@@ -1526,6 +1575,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        auto & ctx_tgt = params.ctx_tgt;
+
+        // the Inkling2 head needs the target's anchor-row device features; a chunked prompt has none, so the
+        // round is skipped rather than drafting from a zero context
+        if (is_inkling2_dspark && feat_dev && llama_get_embeddings_layer_inp_dev_rows(ctx_tgt) <= 0) {
+            for (auto & dp : dparams) {
+                dp.drafting = false;
+            }
+            return;
+        }
 
         // every drafting sequence's noise block goes into one decode, and the graph reads the batch as equal blocks
         // (n_tokens / n_seqs_unq each: the conv and the selector). [TAG_SPEC_DRAFT_WIDTHS] A narrowed round
@@ -1566,7 +1625,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const int32_t n_block_tokens = n_block[seq_id];
             i_block_beg[seq_id] = batch.n_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, !is_dflash2);
+                common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, lattice_k == 0);
             }
         }
 
@@ -1575,7 +1634,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // decode this width's noise blocks in a single batch
+        if (is_inkling2_dspark && feat_dev) {
+            // the block context: one anchor-row feature per drafting sequence, in batch order
+            std::vector<int32_t> sel;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting && n_block[seq_id] == width && anchor_row[seq_id] >= 0) {
+                    sel.push_back(anchor_row[seq_id]);
+                }
+            }
+            llama_set_embeddings_layer_inp_dev_select(ctx_tgt, sel.empty() ? nullptr : sel.data(), (int32_t) sel.size());
+            llama_set_inject_dev(ctx_dft, true);
+        }
         int ret = llama_decode(ctx_dft, batch);
+        if (is_inkling2_dspark && feat_dev) {
+            llama_set_inject_dev(ctx_dft, false);
+            llama_set_embeddings_layer_inp_dev_select(ctx_tgt, nullptr, 0);
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
             return;
@@ -1605,7 +1679,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // otherwise (the toggle off, T=0, a chain that does not end in dist) the argmax loop below, unchanged
             // the sampled draft is the default under LLAMA_SPEC_REJECTION; LLAMA_DFLASH2_GREEDY=1 keeps the argmax walk
             static const bool greedy = [] { const char * e = getenv("LLAMA_DFLASH2_GREEDY"); return e != nullptr && atoi(e) != 0; }();
-            if (is_dflash2 && !greedy && dp.q && dp.smpl_tgt && common_speculative_rejection() && common_sampler_rejection_ok(dp.smpl_tgt)) {
+            if (lattice_k > 0 && !greedy && dp.q && dp.smpl_tgt && common_speculative_rejection() && common_sampler_rejection_ok(dp.smpl_tgt)) {
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
@@ -1613,18 +1687,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 common_sampler_ptr copy(common_sampler_clone(dp.smpl_tgt));
 
-                std::vector<llama_token_data> cand(selector_top_k);
+                std::vector<llama_token_data> cand(lattice_k);
                 int32_t predecessor = 0;
                 // [TAG_SPEC_ADAPT_WIDTH] the server's cap on this round's draft length, by depth and acceptance
                 const int32_t n_take = dp.n_cap > 0 ? std::min(dp.n_cap, n_block_tokens - 1) : n_block_tokens - 1;
                 for (int32_t i = 1; i < n_block_tokens && (int32_t) result.size() < n_take; ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                    const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+                    const float * scores = row + lattice_k + (size_t) predecessor * lattice_k;
 
                     // the argmax first, as the fallback reads it; p the selector's softmax
-                    const float s_max = *std::max_element(scores, scores + selector_top_k);
+                    const float s_max = *std::max_element(scores, scores + lattice_k);
                     float sum = 0.0f;
-                    for (int32_t k = 0; k < selector_top_k; ++k) {
+                    for (int32_t k = 0; k < lattice_k; ++k) {
                         cand[k] = { (llama_token) row[k], scores[k], std::exp(scores[k] - s_max) };
                         sum += cand[k].p;
                     }
@@ -1646,7 +1720,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.push_back(id);
 
                     predecessor = -1;
-                    for (int32_t k = 0; k < selector_top_k; ++k) {
+                    for (int32_t k = 0; k < lattice_k; ++k) {
                         if ((llama_token) row[k] == id) {
                             predecessor = k;
                             break;
@@ -1664,7 +1738,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
-            if (is_dflash2) {
+            if (lattice_k > 0) {
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
@@ -1672,14 +1746,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const int32_t n_take = dp.n_cap > 0 ? std::min(dp.n_cap, n_block_tokens - 1) : n_block_tokens - 1;
                 for (int32_t i = 1; i < n_block_tokens && (int32_t) result.size() < n_take; ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                    const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+                    const float * scores = row + lattice_k + (size_t) predecessor * lattice_k;
 
                     predecessor = (int32_t) std::distance(scores,
-                            std::max_element(scores, scores + selector_top_k));
+                            std::max_element(scores, scores + lattice_k));
                     if (params.p_min > 0.0f) {
                         // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                         float sum = 0.0f;
-                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                        for (int32_t k = 0; k < lattice_k; ++k) {
                             sum += std::exp(scores[k] - scores[predecessor]);
                         }
                         if (1.0f / sum < params.p_min) {

@@ -107,8 +107,25 @@ LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 // LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
 LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 
+// [PR33695] which input a layer captures for a draft: none, the hyper-connection stream mean
+// (every earlier DFlash target), or the attention-mix input (Qwen4-35B-A3B DFlash2 only)
+enum llama_layer_input : uint8_t {
+    LLAMA_LAYER_INPUT_NONE = 0,
+    LLAMA_LAYER_INPUT_DEFAULT,
+    LLAMA_LAYER_INPUT_ATTN_MIX,
+};
+
+// [PR33695] DFlash generation of a draft model, read from its own metadata
+enum llama_dflash_variant : uint8_t {
+    LLAMA_DFLASH_VARIANT_DFLASH  = 0,
+    LLAMA_DFLASH_VARIANT_DFLASH2,
+};
+
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+
+// [PR33695] the same, choosing the capture kind the draft was trained on
+LLAMA_API void llama_set_embeddings_layer_inp_for_draft(struct llama_context * ctx, uint32_t lid, enum llama_dflash_variant variant);
 
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
@@ -269,6 +286,15 @@ LLAMA_API int32_t llama_ridgefill_seq_set_rows(struct llama_context * ctx, llama
 //
 
 LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+
+// [PR33695] DFlash1 or DFlash2 (a draft with a selector top-k is DFlash2)
+LLAMA_API enum llama_dflash_variant llama_model_dflash_variant(const struct llama_model * model);
+
+// Inkling2 DSpark drafts: rank of the embedding-space Markov head (0 for every other draft)
+LLAMA_API int32_t llama_model_dspark_context_rank(const struct llama_model * model);
+
+// DSpine refinement tail candidate count (0 when the draft has no code bridge)
+LLAMA_API int32_t llama_model_dspine_tail_top_k(const struct llama_model * model);
 
 // every layer of the model attends through a sliding window (llama_model_n_swa)
 LLAMA_API bool llama_model_all_swa(const struct llama_model * model);

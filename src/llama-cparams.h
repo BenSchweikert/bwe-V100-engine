@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ext.h"   // [PR33695] llama_layer_input
 
 #include <cstdint>
 #include <vector>
@@ -58,7 +59,7 @@ struct llama_cparams {
     bool kv_unified;
     bool pipeline_parallel;
 
-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] which input to capture per layer
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

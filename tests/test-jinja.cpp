@@ -791,6 +791,19 @@ static void test_filters(testing & t) {
         "{\"a\": 1, \"b\": 2}"
     );
 
+    // sort_keys sorts the keys of nested objects too, at every depth, and leaves array order alone
+    test_template(t, "tojson sort_keys=true nested",
+        "{{ data|tojson(sort_keys=true) }}",
+        {{"data", json::object({
+            {"outer", json::object({
+                {"z", 1},
+                {"m", json::object({{"y", 2}, {"a", json::array({"z", "a"})}})},
+            })},
+            {"alpha", 0},
+        })}},
+        "{\"alpha\": 0, \"outer\": {\"m\": {\"a\": [\"z\", \"a\"], \"y\": 2}, \"z\": 1}}"
+    );
+
     test_template(t, "tojson",
         "{{ data|tojson }}",
         {{"data", {{"a", 1}, {"b", json::array({1, 2})}}}},

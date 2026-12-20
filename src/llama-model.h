@@ -307,6 +307,7 @@ struct llama_layer {
     struct ggml_tensor * wv_enc    = nullptr;
     struct ggml_tensor * wo_enc    = nullptr;
     struct ggml_tensor * wqkv_gate = nullptr;
+    struct ggml_tensor * wqkv_z    = nullptr;
 
     // relative position bias
     struct ggml_tensor * attn_rel_b       = nullptr;
@@ -547,6 +548,7 @@ struct llama_layer {
     struct ggml_tensor * ssm_f_a    = nullptr;
     struct ggml_tensor * ssm_f_b    = nullptr;
     struct ggml_tensor * ssm_beta   = nullptr;
+    struct ggml_tensor * ssm_beta_alpha_cat = nullptr;
     struct ggml_tensor * ssm_g_a    = nullptr;
     struct ggml_tensor * ssm_g_b    = nullptr;
     struct ggml_tensor * ssm_o_norm = nullptr;
@@ -576,8 +578,10 @@ struct llama_layer {
     struct ggml_tensor * hc_attn_down   = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
+    struct ggml_tensor * hc_attn_down_inject = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
     struct ggml_tensor * hc_ffn_down    = nullptr;
+    struct ggml_tensor * hc_ffn_down_inject = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
 
@@ -612,6 +616,29 @@ struct llama_layer {
     struct ggml_tensor * shortconv_attn = nullptr; // [K, n_embd]
     struct ggml_tensor * shortconv_mlp  = nullptr; // [K, n_embd]
     struct ggml_tensor * ffn_gscale     = nullptr; // F32 [1]
+
+    // inkling2
+    struct ggml_tensor * attn_rel         = nullptr;
+    struct ggml_tensor * attn_rel_bias    = nullptr;
+    // inkling2 dspark drafter layers
+    struct ggml_tensor * attn_k_ctx       = nullptr; // K from the fused target features
+    struct ggml_tensor * attn_v_ctx       = nullptr;
+    struct ggml_tensor * attn_k_ctx_norm  = nullptr;
+    struct ggml_tensor * dflare_norm      = nullptr; // norm before the ctx projection
+    struct ggml_tensor * attn_q_clip      = nullptr;
+    struct ggml_tensor * attn_rel_clip    = nullptr;
+    struct ggml_tensor * attn_sink_proj   = nullptr;
+    struct ggml_tensor * attn_q_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_inp_norm  = nullptr;
+    struct ggml_tensor * attn_v_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_conv      = nullptr;
+    struct ggml_tensor * attn_v_conv      = nullptr;
+    struct ggml_tensor * attn_k_conv_proj = nullptr;
+    struct ggml_tensor * attn_v_conv_proj = nullptr;
+    struct ggml_tensor * attn_post_conv   = nullptr;
+    struct ggml_tensor * attn_res_query   = nullptr;
+    struct ggml_tensor * ffn_post_conv    = nullptr;
+    struct ggml_tensor * ffn_res_query    = nullptr;
 };
 
 struct llama_device {
@@ -647,6 +674,7 @@ struct llama_model {
 
     struct ggml_tensor * output_norm     = nullptr;
     struct ggml_tensor * output_res_score = nullptr; // kimi-k3: final cross-layer residual mix
+    struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
@@ -715,10 +743,29 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w2_s = nullptr;
     struct ggml_tensor * dspark_conf_proj   = nullptr;
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    // dspark (inkling2): the target-feature fuse, the block mask embedding and the embedding-space Markov head
+    struct ggml_tensor * dspark_fuse        = nullptr; // F32 [n_target_layers, n_layer + 1]
+    struct ggml_tensor * dspark_mask_embd   = nullptr; // F32 [n_embd]
+    struct ggml_tensor * dspark_norm        = nullptr; // F32 [n_embd]
+    struct ggml_tensor * dspark_joint_proj  = nullptr; // [2*n_embd + 2*rank, 3*rank]
+    struct ggml_tensor * dspark_joint_proj_b = nullptr;
+    struct ggml_tensor * dspark_hidden_out  = nullptr; // [rank, n_embd]
+    struct ggml_tensor * dspark_hidden_out_b = nullptr;
 
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+
+    // dspine code bridge
+    struct ggml_tensor * bridge_codebook     = nullptr;  // [code_size, n_embd]
+    struct ggml_tensor * bridge_read         = nullptr;  // [n_embd, rank]      (last feature layer)
+    struct ggml_tensor * bridge_early_read   = nullptr;  // [n_embd, rank, n_early]
+    struct ggml_tensor * bridge_write        = nullptr;  // [rank, n_embd, n_layers]
+    struct ggml_tensor * bridge_gate_w       = nullptr;  // [rank, code_size]
+    struct ggml_tensor * bridge_gate_b       = nullptr;  // [rank]
+    struct ggml_tensor * bridge_pred_gate_w  = nullptr;  // [rank, code_size]
+    struct ggml_tensor * bridge_prev_w       = nullptr;  // [rank, code_size]
+    struct ggml_tensor * bridge_out_w        = nullptr;  // [code_size, rank]   (zero)
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;

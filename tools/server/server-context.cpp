@@ -118,6 +118,20 @@ enum slot_state {
     SLOT_STATE_GENERATING,
 };
 
+// [Q4_VISION_MTP] A Qwen4 (qwen4exp) MTP draft cannot be fed an image-embedding batch: the
+// chunk decode runs at the prompt's positions and the draft's QSA input scan then asserts
+// ("qsa: cell position runs past the cell window", llama-memory-hybrid-idx.cpp:763).
+// So media chunks are never handed to the drafter, and a slot whose prompt carries media
+// drafts nothing. Text-only requests keep MTP. LLAMA_SPEC_SKIP_ON_MEDIA=0 restores the
+// old (crashing) behaviour.
+static bool spec_skip_media() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SPEC_SKIP_ON_MEDIA");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 struct server_slot; // forward declaration
 
 struct server_batch {
@@ -856,6 +870,13 @@ struct server_slot {
             return 0;
         }
 
+        // [Q4_VISION_MTP] a prompt that carries images drafts nothing: the MTP draft does not
+        // follow the multimodal chunk decode (see spec_skip_media), so its state would lag the
+        // target's. Text-only requests in the same slot keep drafting.
+        if (spec_skip_media() && prompt.tokens.has_media()) {
+            return 0;
+        }
+
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
@@ -1150,7 +1171,8 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
         if (mbatch) {
             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
             if (embd) {
-                void * cb_data = slot.spec;
+                // [Q4_VISION_MTP] image embeddings never reach the drafter, see spec_skip_media()
+                void * cb_data = spec_skip_media() ? nullptr : slot.spec;
                 static auto cb = [](llama_batch batch, void * user_data) {
                     common_speculative * spec = static_cast<common_speculative *>(user_data);
                     if (!common_speculative_process(spec, batch)) {
@@ -7035,6 +7057,11 @@ private:
                                     if (m > n_past) {
                                         marks.push_back(m);
                                     }
+                                }
+                                // the plan reads the target's sequence end to tell a resumed prefix from a fresh prompt; trim the
+                                // cached tail here (the prompt trim below runs after this block) so a reused slot does not look resumed
+                                if (!slot.ridgefill_sweep) {
+                                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
                                 }
                                 common_speculative_prefill_plan(spec.get(), slot.id, n_end, marks);
                             }

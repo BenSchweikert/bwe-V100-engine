@@ -3028,6 +3028,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
+        {"--ridgefill-tail-frac"}, "F",
+        "RidgeFill: exact tail as a fraction of the prompt, so it grows with it (default: 0, a fixed tail)",
+        [](common_params & params, const std::string & value) {
+            size_t end = 0;
+            double parsed = 0.0;
+            try {
+                parsed = std::stod(value, &end);
+            } catch (const std::exception &) {
+                throw std::invalid_argument("--ridgefill-tail-frac expects a number in [0, 1)");
+            }
+            if (end != value.size() || !(parsed >= 0.0 && parsed < 1.0)) {
+                throw std::invalid_argument("--ridgefill-tail-frac expects a number in [0, 1)");
+            }
+            params.ridgefill_tail_frac = (float) parsed;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ridgefill-tail-max"}, "N",
+        "RidgeFill: upper bound for a fractional exact tail (default: 0, no cap)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--ridgefill-tail-max must be nonnegative");
+            }
+            params.ridgefill_tail_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--ridgefill-min-prompt"}, "N",
         string_format("RidgeFill: prompts shorter than N tokens are not filled (default: %d)", params.ridgefill_min_prompt),
         [](common_params & params, int value) {

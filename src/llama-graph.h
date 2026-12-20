@@ -1485,6 +1485,15 @@ struct llm_graph_context {
       llm_graph_input_attn_kv * inp_attn,
                   ggml_tensor * inp_out_ids) const;
 
+    // Muse-Glimmer variant on the ISWA cache (late global K/V only, speed fill)
+    bool build_ridgefill_muse(
+            const llama_model & model,
+                          int   il,
+                  ggml_tensor * inp,
+                  ggml_tensor * inp_pos,
+      llm_graph_input_attn_kv_iswa * inp_attn,
+                  ggml_tensor * inp_out_ids) const;
+
     // RidgeFill (llama-ridgefill.cpp): the rows / correction-scale input of a filled ubatch, nullptr if it has neither
     llm_graph_input_ridgefill * build_inp_ridgefill(llm_graph_input_attn_kv * inp_attn) const;
 

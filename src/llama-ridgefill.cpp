@@ -5,6 +5,7 @@
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
@@ -267,11 +268,12 @@ static void llama_ridgefill_init_impl(const llama_model & model, const char * pa
     const int64_t n_embd  = hparams.n_embd;
 
     const bool hybrid = model.arch == LLM_ARCH_QWEN35;
+    const bool muse   = model.arch == LLM_ARCH_MUSE_GLIMMER;
 
     // the fill graph knows these blocks only; qwen35's text positions are equal across its M-RoPE sections
-    if ((model.arch != LLM_ARCH_LLAMA && model.arch != LLM_ARCH_QWEN3 && !hybrid) ||
-        hparams.n_expert > 0 || hparams.use_kq_norm || hparams.swa_type != LLAMA_SWA_TYPE_NONE ||
-        (!hybrid && hparams.n_pos_per_embd() != 1)) {
+    if ((model.arch != LLM_ARCH_LLAMA && model.arch != LLM_ARCH_QWEN3 && !hybrid && !muse) ||
+        hparams.n_expert > 0 || (hparams.use_kq_norm && !muse) || (hparams.swa_type != LLAMA_SWA_TYPE_NONE && !muse) ||
+        (!hybrid && !muse && hparams.n_pos_per_embd() != 1)) {
         throw std::runtime_error(format("model arch '%s' (or its configuration) is not supported", llm_arch_name(model.arch)));
     }
 
@@ -391,6 +393,7 @@ static void llama_ridgefill_init_impl(const llama_model & model, const char * pa
 
     for (int il = split; il < n_layer; ++il) {
         const bool recr = hybrid && hparams.is_recr(il);
+        const bool muse_swa = muse && hparams.is_swa(il); // the exact tail covers the SWA window, no SWA layer is filled
 
         const std::string name_w  = format("blk.%d.ridgefill.weight", il);
         const std::string name_b  = format("blk.%d.ridgefill.bias",   il);
@@ -401,14 +404,20 @@ static void llama_ridgefill_init_impl(const llama_model & model, const char * pa
 
         if (!w_meta[il] && !b_meta[il] && recr) {
             LLAMA_LOG_WARN("%s: no map for GDN layer %d, it is filled with the identity (x = h_S)\n", __func__, il);
+        } else if (!w_meta[il] && !b_meta[il] && muse_swa) {
+            // skipped by the Muse fill graph; no projector map needed
         } else if (!w_meta[il] || !b_meta[il]) {
             throw std::runtime_error(format("missing projector tensor '%s'", (!w_meta[il] ? name_w : name_b).c_str()));
         } else {
-            if (ggml_n_dims(w_meta[il]) != 2 || w_meta[il]->ne[0] != n_embd || w_meta[il]->ne[1] != n_embd) {
+            const int64_t n_kv_out = (int64_t) hparams.n_embd_k_gqa(il) + (int64_t) hparams.n_embd_v_gqa(il);
+            const int64_t w_rows  = w_meta[il]->ne[1];
+            const bool shape_ok = ggml_n_dims(w_meta[il]) == 2 && w_meta[il]->ne[0] == n_embd &&
+                (w_rows == n_embd || (muse && !muse_swa && w_rows == n_kv_out));
+            if (!shape_ok) {
                 throw std::runtime_error(format("projector tensor '%s' has a wrong shape", name_w.c_str()));
             }
-            if (ggml_n_dims(b_meta[il]) != 1 || b_meta[il]->ne[0] != n_embd || b_meta[il]->type != GGML_TYPE_F32) {
-                throw std::runtime_error(format("projector tensor '%s' must be F32 [n_embd]", name_b.c_str()));
+            if (ggml_n_dims(b_meta[il]) != 1 || b_meta[il]->ne[0] != w_rows || b_meta[il]->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("projector tensor '%s' must be F32 [%lld]", name_b.c_str(), (long long) w_rows));
             }
             expected.insert(name_w);
             expected.insert(name_b);
@@ -1556,13 +1565,36 @@ ggml_tensor * build_ridgefill_late(
             qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
             g.cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
-            ggml_tensor * beta = g.build_lora_mm(layer.ssm_beta, cur, layer.ssm_beta_s);
-            beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+            // With the a and b weights merged at load (see qwen35 load_arch_tensors) the backend repacks
+            // the merged weight and its views stay unreadable to the tensor-core route: read the merged
+            // weight here too, as qwen35 build_layer_attn_linear does.
+            ggml_tensor * ab_w = layer.ssm_alpha->view_src;
+            const bool ab_merged = ab_w != nullptr && ab_w == layer.ssm_beta->view_src &&
+                layer.ssm_alpha->view_offs == 0 && layer.ssm_beta->view_offs == ggml_nbytes(layer.ssm_alpha) &&
+                ab_w->ne[1] == 2*num_v_heads &&
+                layer.ssm_alpha_s == nullptr && layer.ssm_beta_s == nullptr && g.loras->empty() &&
+                (g.ubatch.n_tokens <= 8 || (ab_w->flags & GGML_TENSOR_FLAG_BACKEND_LAYOUT) != 0);
+
+            ggml_tensor * beta;
+            ggml_tensor * alpha;
+            if (ab_merged) {
+                ggml_tensor * ab = ggml_mul_mat(ctx0, ab_w, cur);
+                g.cb(ab, "ab", il);
+                const size_t es = ggml_element_size(ab);
+                beta = ggml_view_4d(ctx0, ab, 1, num_v_heads, n_seq_tokens, n_seqs, es,
+                        ab->nb[1], ab->nb[1]*n_seq_tokens, num_v_heads*es);
+                beta = ggml_cont(ctx0, beta);
+                alpha = ggml_view_3d(ctx0, ab, num_v_heads, n_seq_tokens, n_seqs,
+                        ab->nb[1], ab->nb[1]*n_seq_tokens, 0);
+            } else {
+                GGML_ASSERT(ab_w == nullptr || !(ab_w->flags & GGML_TENSOR_FLAG_BACKEND_LAYOUT));
+                beta = g.build_lora_mm(layer.ssm_beta, cur, layer.ssm_beta_s);
+                beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+                alpha = g.build_lora_mm(layer.ssm_alpha, cur, layer.ssm_alpha_s);
+                alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+            }
             beta = ggml_sigmoid(ctx0, beta);
             g.cb(beta, "beta_sigmoid", il);
-
-            ggml_tensor * alpha = g.build_lora_mm(layer.ssm_alpha, cur, layer.ssm_alpha_s);
-            alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
 
             ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, layer.ssm_dt);
             ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
@@ -2173,6 +2205,80 @@ bool llm_graph_context::build_ridgefill(
     }
 
     // a filled ubatch has no outputs, but set_inputs() still writes this input
+    if (inp_out_ids) {
+        ggml_build_forward_expand(gf, inp_out_ids);
+    }
+
+    return true;
+}
+
+// Muse-Glimmer (muse-glimmer): ISWA cache, NoPE on the global layers, gated attention.
+// A filled ubatch runs layers [0, split) only; for every late global layer the input is predicted from the
+// layer-split input and only its K/V is written to the base cache (SWA layers need no prefix: the exact tail
+// covers the whole SWA window). Only the speed (bulk) fill is supported.
+bool llm_graph_context::build_ridgefill_muse(
+        const llama_model & model,
+                      int   il,
+              ggml_tensor * inp,
+              ggml_tensor * inp_pos,
+  llm_graph_input_attn_kv_iswa * inp_attn,
+              ggml_tensor * inp_out_ids) const {
+    GGML_UNUSED(inp_pos);
+    if (!ridgefill || il != ridgefill->split) {
+        return false;
+    }
+    if (ridgefill_params.fill == LLM_RIDGEFILL_FILL_NONE) {
+        return false;
+    }
+
+    const auto * mctx_cur = inp_attn->mctx->get_base();
+
+    for (int il_fill = il; il_fill < n_layer; ++il_fill) {
+        if (hparams.is_swa(il_fill)) {
+            continue;
+        }
+        const auto & layer = model.layers[il_fill];
+        if (!ridgefill->w[il_fill] || !ridgefill->b[il_fill]) {
+            throw std::runtime_error(format("RidgeFill: no map for late global layer %d", il_fill));
+        }
+
+        ggml_tensor * cur = ggml_mul_mat(ctx0, ridgefill->w[il_fill], inp);
+        cur = ggml_add(ctx0, cur, ridgefill->b[il_fill]);
+        cb(cur, "ridgefill_out", il_fill);
+
+        ggml_tensor * Kcur = nullptr;
+        ggml_tensor * Vcur = nullptr;
+        const int64_t n_kv_k = (int64_t) hparams.n_embd_k_gqa(il_fill);
+        const int64_t n_kv_v = (int64_t) hparams.n_embd_v_gqa(il_fill);
+        if (ridgefill->w[il_fill]->ne[1] == n_kv_k + n_kv_v) {
+            // direct K/V projector: cur is [n_kv_k + n_kv_v, n_tokens] holding the post-k-norm K and raw V
+            const int64_t n_embd_head = hparams.n_embd_head_k(il_fill);
+            const int64_t n_head_kv   = hparams.n_head_kv(il_fill);
+            const int64_t n_tokens    = cur->ne[1];
+            Kcur = ggml_view_3d(ctx0, cur, n_embd_head, n_head_kv, n_tokens,
+                    ggml_row_size(cur->type, n_embd_head), cur->nb[1], 0);
+            Vcur = ggml_view_3d(ctx0, cur, n_embd_head, n_head_kv, n_tokens,
+                    ggml_row_size(cur->type, n_embd_head), cur->nb[1], ggml_row_size(cur->type, n_kv_k));
+        } else {
+            cur = build_norm(cur, layer.attn_norm, NULL, LLM_NORM_RMS, il_fill);
+            cb(cur, "attn_norm", il_fill);
+
+            // the Q projection is not used and so not computed; the global layers are NoPE
+            auto [Qcur, Kcur_, Vcur_] = build_qkv(layer, cur, n_embd_head_k, n_head, n_head_kv, il_fill);
+            GGML_UNUSED(Qcur);
+            Kcur = Kcur_;
+            Vcur = Vcur_;
+
+            if (layer.attn_k_norm) {
+                Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il_fill);
+                cb(Kcur, "Kcur_normed", il_fill);
+            }
+        }
+
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il_fill));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il_fill));
+    }
+
     if (inp_out_ids) {
         ggml_build_forward_expand(gf, inp_out_ids);
     }

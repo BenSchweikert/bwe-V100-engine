@@ -127,7 +127,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
 
     // [TAG_DFLASH2_FEAT_DEV], see llama_cparams::layer_inp_dev_rows and inject_dev
     void    set_embeddings_layer_inp_dev(int32_t n_rows_max);
