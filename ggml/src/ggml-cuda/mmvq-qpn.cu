@@ -1448,6 +1448,8 @@ static const qpn_group_shape_cfg qpn_group_cfgs[] = {
     { 12288,  1024, 5120, 4, 2, 0 }, // attn q + gate with k, when v is not repacked (q alone: 4,2, unstaged)
     { 10240,  6144, 5120, 3, 2, 0 }, // GDN qkv + z: Q5_K 81.7 -> 79.7 us (staged 2,4: 77.0), Q4_K 65.9 -> 61.6 (staged 63.4); no staging
     { 17408, 17408, 5120, 2, 4, 1 }, // ffn up + gate, staged as each alone (so bit-identical to two launches): Q5_K + Q4_K 137.4 -> 132.2
+    { 19968, 19968, 6656, 2, 4, 1 }, // [local] Muse ffn up + gate (each alone: 2,4 staged)
+    {  4096,   256, 6656, 8, 1, 0 }, // [local] Muse attn q with k, v joins as the third (qpn_group3_cfgs)
 };                                   //   (unstaged at 3,2: 134.3, so staging still wins)
 
 // at 5 to 8 tokens, the split of each product alone at those widths (qpn_cfgs_0095), so a pair is bit-identical to
@@ -1456,6 +1458,8 @@ static const qpn_group_shape_cfg qpn_group_cfgs_0095[] = {
     { 10240,  6144, 5120, 4, 1, 2 }, // GDN qkv + z (alone: 4,1 at mode 3 and 4,1 at mode 2)
     { 17408, 17408, 5120, 2, 4, 2 }, // ffn up + gate (alone: 2,4 at mode 2)
     { 12288,  1024, 5120, 4, 2, 3 }, // attn q + gate with k, when v is not repacked (q alone: 4,2 at mode 3)
+    { 19968, 19968, 6656, 2, 4, 2 }, // [local] Muse ffn up + gate (alone: 2,4 at mode 2)
+    {  4096,   256, 6656, 8, 1, 2 }, // [local] Muse attn q with k (v joins as the third)
 };
 
 static bool ggml_cuda_qpn_group_config(const int64_t n0, const int64_t n1, const int64_t k, const int T, int & S, int & R, int & stage) {
@@ -1603,6 +1607,7 @@ void ggml_cuda_mul_mat_qpn2(ggml_backend_cuda_context & ctx, const ggml_tensor *
 struct qpn_group3_cfg { int64_t n0, n1, n2, k; int S, R, S12, mode; };
 static const qpn_group3_cfg qpn_group3_cfgs[] = {
     { 12288, 1024, 1024, 5120, 4, 2, 8, 3 }, // k, v at split-K 8, one tile a block, first: per layer, against q alone with k and v on dp4a,
+    {  4096,  256,  256, 6656, 8, 1, 8, 3 }, // [local] Muse attn q (8,1 as alone) with k and v at split-K 8
 };                                           // 79.5 -> 68.4 us at 4 tokens, 99.2 -> 83.5 at 8 (S12 = 4: 81.9, 89.4; 2: 76.4, 85.7)
 
 // the draft step's (one token) q + gate, k, v, all Q6_K: q's split (4, 2), k and v at split-K 8 (qpn_group3_cfgs)
