@@ -3757,17 +3757,30 @@ void llama_context::extract_ubatch_outputs(const llm_graph_result * res, const l
             (int32_t) ubatch.n_tokens <= cparams.layer_inp_dev_rows) {
         layer_inp_dev_t.clear();
         layer_inp_dev_backend = nullptr;
+        // multi-GPU layer split: the feature layers can sit on different devices; the device path needs them on one
+        // backend, so fall back to the host copy then (local patch, bwe assumed a single GPU)
+        bool one_backend = true;
         for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
             if (cparams.embeddings_layer_inp[il]) {
                 ggml_tensor * t = res->get_layer_inp((int) il);
                 GGML_ASSERT(t != nullptr && "layer input tensor not found");
                 ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), t);
-                GGML_ASSERT(be != nullptr && (layer_inp_dev_backend == nullptr || layer_inp_dev_backend == be));
+                if (be == nullptr || (layer_inp_dev_backend != nullptr && layer_inp_dev_backend != be)) {
+                    one_backend = false;
+                    break;
+                }
                 layer_inp_dev_backend = be;
                 layer_inp_dev_t.push_back(t);
             }
         }
-        layer_inp_dev_n = (int32_t) ubatch.n_tokens;
+        if (one_backend) {
+            layer_inp_dev_n = (int32_t) ubatch.n_tokens;
+        } else {
+            layer_inp_dev_t.clear();
+            layer_inp_dev_backend = nullptr;
+            layer_inp_dev_n = 0;
+            extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        }
     } else {
         layer_inp_dev_n = 0;
         extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
