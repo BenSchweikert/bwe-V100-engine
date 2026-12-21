@@ -19,6 +19,7 @@ services:
       LLAMA_CACHE_CKPT_KEEP: "24"           # keep enough prompt-cache checkpoints for mid-history edits
       LLAMA_DFLASH2_FEAT_DEV: "0"           # draft features via the host (the device copy crashes under -sm tensor)
       LLAMA_EMBD_DEVICE: "0"                # token embeddings in RAM (~1.4 GB per GPU, room for -ub 2048)
+      LLAMA_SPEC_SKIP_ON_MEDIA: "0"         # keep drafting on image prompts (upstream default skips them: 163 -> 56 tok/s)
       # QPN split for the q-gate / down / o / v slices at 8 tokens: -0.8 ms per verify step (~3 %)
       LLAMA_QPN_SHAPE_CFG: "4096,6656,8,1,1,0,2;6656,19968,8,1,1,0,2;6656,4096,8,1,1,0,2;256,6656,8,1,1,0,2"
     deploy:

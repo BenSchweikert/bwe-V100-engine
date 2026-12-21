@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B on 2x V100-SXM2 16 GB
 
-This branch (`muse-v100-opt`) is [bwe-V100-engine](https://github.com/andreasknopke/bwe-V100-engine) at `5dcf755` plus
+This branch (`muse-v100-opt`) is [bwe-V100-engine](https://github.com/andreasknopke/bwe-V100-engine) at `72a4b69` plus
 the patches below, tuned for **Muse-Glimmer-1.5-30B UD-Q4_K_XL with the DFlash2 draft, tensor-parallel over two V100-SXM2
 16 GB**, 160k context, 2 slots and vision (mmproj on the CPU).
 
@@ -8,7 +8,6 @@ the patches below, tuned for **Muse-Glimmer-1.5-30B UD-Q4_K_XL with the DFlash2 
 
 | Commit | What | Effect |
 |---|---|---|
-| server: build fix | `slot.ridgefill_sweep` is not in this tree | builds |
 | vocab, mtmd | `inkling2` pre-tokenizer, `muse-glimmer-1.5` projector name | loads Muse 1.5 |
 | chat | Muse parser honours `response_format` (JSON schema) | structured output |
 | context | DFlash2 feature layers on several GPUs fall back to the host | `-sm layer` with the draft |
@@ -58,6 +57,17 @@ The draft must be the `-ownhead` GGUF (the DFlash2 draft with a copy of the targ
 
 Decode rates depend on how often the draft is accepted and vary by ±15 % with the text; the time per step is the
 steadier measure: 35.7 ms (layer split) -> ~28 ms (this branch, 8-token verify).
+
+## 256k context
+
+`-c 262144` fits next to bge-m3 (1 GB on GPU 1) with `-b 2048 -ub 1024` (at `-ub 2048` GPU 1 runs out of memory during
+prefill): 241k-token prompt in 293 s (822 tok/s), decode 96-120 tok/s after it, needle test 5/5, 14.1 / 15.1 GB in use.
+
+## Upstream since 5dcf755
+
+Rebased onto `72a4b69`: the DFlash2 fix for huge prompts is in; the GQA16 prompt attention measured no change here
+(tensor-parallel, `-ub 2048`: 1021 vs 1022 tok/s at 33k, 922 vs 927 at 121k); RidgeFill stays off (approximate late-layer
+fill, 95-97 % top-1 agreement upstream). The old base is kept as branch `muse-v100-opt-5dcf755`.
 
 ## Not done / findings
 
