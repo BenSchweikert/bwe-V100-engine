@@ -179,6 +179,16 @@ struct common_chat_msg_spans {
         return false;
     }
 
+    // local patch: start of any message (user, assistant, tool)
+    bool is_any_start(int32_t pos) const {
+        for (const auto & sp : spans) {
+            if (sp.valid() && pos == (int32_t) sp.pos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     int32_t last_user_message_pos() const {
         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
             if (it->role == COMMON_CHAT_ROLE_USER) {
