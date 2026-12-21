@@ -21,6 +21,16 @@ the patches below, tuned for **Muse-Glimmer-1.5-30B UD-Q4_K_XL with the DFlash2 
 and the draft vocabulary ranking (`draft-vocab-muse.txt`, from `mkvocab.py`: the default list in the upstream image is
 Qwen's and gives Muse an arbitrary subset; German +27 %).
 
+## Models
+
+```
+pip install -U "huggingface_hub[cli]" numpy pyyaml
+M=/path/to/models/muse-glimmer
+hf download unsloth/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+    dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf --local-dir $M
+python3 deploy/muse/make_ownhead.py $M    # -> dflash-Muse-Glimmer-1.5-30B-Q4_K_M-ownhead.gguf (3.4 GB)
+```
+
 ## Build and run
 
 ```
