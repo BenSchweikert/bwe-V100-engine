@@ -591,6 +591,7 @@ static projector_type clip_projector_type_from_string(const std::string & str) {
             return pair.first;
         }
     }
+    if (str == "muse-glimmer-1.5") { return PROJECTOR_TYPE_MUSE_GLIMMER; } // local test: 1.5 projector mapped to the 1.0 path
     return PROJECTOR_TYPE_UNKNOWN;
 }
 
