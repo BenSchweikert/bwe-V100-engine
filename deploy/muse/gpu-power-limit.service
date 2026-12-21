@@ -1,0 +1,13 @@
+[Unit]
+Description=GPU-Power-Limit 250 W (V100, guards against PSU trips with --split-mode tensor)
+After=nvidia-persistenced.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -pl 250
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
