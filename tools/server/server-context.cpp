@@ -7048,10 +7048,17 @@ private:
                             if (text_only) {
                                 std::vector<llama_pos> marks;
                                 for (const auto & sp : slot.task->params.message_spans.spans) {
-                                    if (sp.role == COMMON_CHAT_ROLE_USER && (int32_t) sp.pos > n_past && (int32_t) sp.pos < n_end) {
+                                    // local patch: every message boundary (tool results and assistant turns too), so a client
+                                    // that edits or prunes an earlier message resumes from the checkpoint before it
+                                    if ((int32_t) sp.pos > n_past && (int32_t) sp.pos < n_end) {
                                         marks.push_back((llama_pos) sp.pos);
                                     }
                                 }
+                                for (int32_t m = (n_past / 8192 + 1) * 8192; m < n_end - 2048; m += 8192) {
+                                    marks.push_back((llama_pos) m);   // long single messages (repository context)
+                                }
+                                std::sort(marks.begin(), marks.end());
+                                marks.erase(std::unique(marks.begin(), marks.end()), marks.end());
                                 for (const int offset : { 4 + n_ubatch, 4 }) {
                                     const int32_t m = n_end - std::min(n_batch, offset);
                                     if (m > n_past) {
@@ -7414,7 +7421,7 @@ private:
                             const char * e = getenv("LLAMA_CKPT_USER_MIN");
                             return e ? std::max(0, atoi(e)) : 0;
                         }();
-                        if (do_checkpoint && slot.prompt.n_tokens() >= ckpt_user_min && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && slot.prompt.n_tokens() >= ckpt_user_min && (spans.is_any_start(slot.prompt.n_tokens()) || slot.prompt.n_tokens() % 8192 == 0)) { // local patch: all messages + every 8192
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
