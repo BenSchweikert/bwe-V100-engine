@@ -601,10 +601,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
+            // [local] a DFlash drafts head stays whole on every device: its logits feed the selectors TOP_K, which the meta
+            // backend runs per row only (a vocabulary split along axis 0 asserted in handle_per_row)
+            if (is_dsv4 || ud->model->arch == LLM_ARCH_DFLASH) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+        }
+        if (std::regex_match(tensor_name, pattern_head_subset_weight) && ud->model->arch == LLM_ARCH_DFLASH) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
         if (std::regex_match(tensor_name, pattern_head_subset_weight) && !is_dsv4) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
@@ -3086,7 +3091,15 @@ bool llama_model::set_head_subset(const int32_t * ids, int32_t n) {
 // or from the tensor output.weight of the GGUF file `path` (the MTP draft's own head, Q3_K), onto the device of its output_norm, and
 // repacked by the DFlash2 routes
 bool llama_model::set_head_subset_dflash(const int32_t * ids, int32_t n, const ggml_tensor * src, const char * path) {
-    if (output != nullptr || output_norm == nullptr || output_norm->buffer == nullptr || (src == nullptr && path == nullptr) ||
+    // [local] a draft with a head of its own (the -ownhead GGUF, needed under --split-mode tensor) takes the subset from that head
+    if (output != nullptr) {
+        if (output_s != nullptr || output_b != nullptr) {
+            return false;
+        }
+        src  = output;
+        path = nullptr;
+    }
+    if (output_norm == nullptr || output_norm->buffer == nullptr || (src == nullptr && path == nullptr) ||
             (src != nullptr && src->ne[0] != (int64_t) hparams.n_embd)) {
         return false;
     }
