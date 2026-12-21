@@ -6512,7 +6512,11 @@ private:
                 if (fill_only && &slot != tu_fill_slot) {
                     return;
                 }
-                if (tu_policy.fix && !tu_engaged && tu_remaining(slot) > tu_peer_rows) {
+                // [local] only where the two-user scheduler could run (tu_capable): without it (Muse: ISWA cache, no layer
+                // groups) this held every new prompt back until the generating slot had finished, and two users ran one after
+                // the other. LLAMA_READER_HOLD=1 restores the old behaviour
+                static const bool reader_hold = [] { const char * e = getenv("LLAMA_READER_HOLD"); return e != nullptr && atoi(e) != 0; }();
+                if (tu_policy.fix && !tu_engaged && (tu_capable || reader_hold) && tu_remaining(slot) > tu_peer_rows) {
                     if (slot_batched != nullptr && tu_remaining(*slot_batched) <= tu_peer_rows) {
                         return;
                     }
